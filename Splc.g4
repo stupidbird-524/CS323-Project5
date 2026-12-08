@@ -1,5 +1,7 @@
 parser grammar Splc;
 options { tokenVocab=SplLexer; }
+
+// 程序由结构体、函数和全局变量的定义组成。
 program: globalDef* EOF;
 globalDef: structDef | functionDef | globalVarDef;
 structDef: STRUCT Identifier LBRACE fieldDef* RBRACE SEMI;
@@ -11,6 +13,8 @@ parameter: variableDecl;
 type: INT | STRUCT Identifier;
 variableDecl: type Identifier arrayDimension*;
 arrayDimension: LBRACK Number RBRACK;
+
+// 花括号块可以嵌套，也是 if、else 和 while 的语句体。
 block: LBRACE statement* RBRACE;
 statement: block | localVarDef | ifStatement | whileStatement | returnStatement | expressionStatement;
 localVarDef: variableDecl (ASSIGN expression)? SEMI;
@@ -19,6 +23,9 @@ whileStatement: WHILE LPAREN expression RPAREN block;
 returnStatement: RETURN expression SEMI;
 expressionStatement: expression SEMI;
 argumentList: expression (COMMA expression)*;
+
+// 左递归分支的顺序决定运算符优先级，幂运算和赋值为右结合。
+// 分支标签对应 IRGenerator 中负责翻译该表达式的访问方法。
 expression
  : Number                                         # IntegerLiteral
  | Identifier LPAREN argumentList? RPAREN         # Call

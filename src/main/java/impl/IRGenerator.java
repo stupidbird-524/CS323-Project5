@@ -10,8 +10,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.StringJoiner;
 
-/** Translates a valid SPL parse tree to LLVM IR. */
+/** 将合法的 SPL 语法树翻译为 LLVM IR。 */
 public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
+    // 类型表示。数组逐维记录长度和元素类型，结构体通过名称查找字段布局。
     private sealed interface Type permits IntegerType, ArrayType, StructType {
         String llvm();
 
@@ -52,6 +53,7 @@ public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
 
     private record Field(int index, Type type) {}
 
+    // 表达式结果。Value 表示可直接用于计算的值，Address 保留存储地址及其中对象的类型。
     sealed interface Operand permits Value, Address {
         Type type();
     }
@@ -70,19 +72,22 @@ public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
 
     private record Function(String symbol, Type returnType, List<Type> parameterTypes) {}
 
+    // 模块与函数的输出缓冲区。局部对象的 alloca 集中放在函数入口块。
     private final StringBuilder ir = new StringBuilder();
     private final StringBuilder entryAllocations = new StringBuilder();
     private final StringBuilder body = new StringBuilder();
+
+    // 符号表。局部作用域按栈维护，栈顶对应当前块。
     private final Map<StructType, Map<String, Field>> structFields = new HashMap<>();
     private final Map<String, Address> globals = new HashMap<>();
     private final Deque<Map<String, Address>> scopes = new ArrayDeque<>();
     private final Map<String, Function> functions = new HashMap<>();
     private int nextTemporary;
     private int nextLabel;
-    // Null once the current path has emitted its terminator.
+    // 当前路径发出终结指令后置空，后续指令须从新的基本块开始。
     private String currentBlock;
 
-    /** Entry point used by the fixed compiler framework. */
+    /** 课程框架调用的入口，返回整个模块的 IR 文本。 */
     public String generate(Splc.ProgramContext tree) {
         ir.setLength(0);
         structFields.clear();
@@ -111,6 +116,7 @@ public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
         return name;
     }
 
+    // 基本块与终结指令。分支和 return 都会结束当前块。
     private String label(String prefix) {
         return prefix + "." + nextLabel++;
     }
@@ -137,6 +143,7 @@ public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
         terminate("br i1 " + flag + ", label %" + whenTrue + ", label %" + whenFalse);
     }
 
+    // 内存读写。需要表达式的值时，才把地址通过 load 转换成值。
     private Value value(Splc.ExpressionContext expression) {
         Operand operand = visit(expression);
         if (operand instanceof Address address) {
@@ -159,7 +166,7 @@ public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
         if (operand instanceof Address address) {
             return address;
         }
-        // An aggregate returned by value needs temporary storage for GEP-based access.
+        // 按值产生的复合对象先存入临时空间，再用 GEP 定位子对象。
         Value value = (Value) operand;
         Address address = allocate(value.type());
         store(value, address);
@@ -178,7 +185,7 @@ public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
     private Type declaredType(Splc.VariableDeclContext ctx) {
         Type type = baseType(ctx.type());
         List<Splc.ArrayDimensionContext> dimensions = ctx.arrayDimension();
-        // Wrap from the innermost dimension out: int a[2][3] is [2 x [3 x i32]].
+        // 从内到外构造数组类型，例如 int a[2][3] 对应 [2 x [3 x i32]]。
         for (int index = dimensions.size() - 1; index >= 0; index--) {
             long length = Long.parseLong(dimensions.get(index).Number().getText());
             type = new ArrayType(length, type);
@@ -186,6 +193,7 @@ public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
         return type;
     }
 
+    // 模块生成。先声明运行时函数并登记结构体和全局变量，再按源码顺序翻译函数。
     @Override
     public Operand visitProgram(Splc.ProgramContext ctx) {
         declareBuiltin("read", List.of());
@@ -212,6 +220,7 @@ public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
         emit("declare " + function.returnType().llvm() + " " + function.symbol() + "(" + types + ")");
     }
 
+    // 函数定义。main0 使用运行时约定的入口名称。
     @Override
     public Operand visitFunctionDef(Splc.FunctionDefContext ctx) {
         List<Splc.ParameterContext> parameters = ctx.parameterList() == null
@@ -224,7 +233,7 @@ public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
             .map(parameter -> declaredType(parameter.variableDecl()))
             .toList();
         Function function = new Function(symbol, baseType(ctx.type()), parameterTypes);
-        // The function body can call this function and any earlier definition.
+        // 进入函数体前登记签名，使函数可以调用自身及此前定义的函数。
         functions.put(name, function);
 
         nextTemporary = 0;
@@ -234,6 +243,7 @@ public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
         currentBlock = "entry";
         scopes.push(new HashMap<>());
 
+        // 数组参数直接绑定调用方地址，整数和结构体参数存入函数自己的局部空间。
         StringJoiner formals = new StringJoiner(", ");
         for (int index = 0; index < parameters.size(); index++) {
             Type type = parameterTypes.get(index);
@@ -264,6 +274,7 @@ public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
         return null;
     }
 
+    // 结构体布局。字段按声明顺序编号，成员访问用这个编号生成 GEP。
     @Override
     public Operand visitStructDef(Splc.StructDefContext ctx) {
         StructType type = new StructType(ctx.Identifier().getText());
@@ -289,6 +300,7 @@ public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
         return null;
     }
 
+    // 块作用域。离开块时弹出这一层绑定，让外层同名变量恢复可见。
     @Override
     public Operand visitBlock(Splc.BlockContext ctx) {
         scopes.push(new HashMap<>());
@@ -311,6 +323,7 @@ public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
         Type type = declaredType(ctx.variableDecl());
         Address address = allocate(type);
         scopes.peek().put(ctx.variableDecl().Identifier().getText(), address);
+        // alloca 在入口块，初始化在声明处执行，因此循环中的声明每轮都会重新初始化。
         Value initial = ctx.expression() == null
             ? new Value(type, "zeroinitializer")
             : value(ctx.expression());
@@ -324,6 +337,7 @@ public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
         return null;
     }
 
+    // 控制流语句。只在仍可继续执行的路径上添加通往后续块的跳转。
     @Override
     public Operand visitReturnStatement(Splc.ReturnStatementContext ctx) {
         terminate("ret " + value(ctx.expression()).typed());
@@ -347,6 +361,7 @@ public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
             startBlock(elseBlock);
             visit(ctx.block(1));
             boolean elseFallsThrough = branchIfOpen(merge);
+            // 两个分支都已终结时，汇合块没有前驱。
             if (!thenFallsThrough && !elseFallsThrough) {
                 return null;
             }
@@ -362,6 +377,7 @@ public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
         String exit = label("while.end");
         terminate("br label %" + check);
 
+        // 循环回边跳回条件块，每次迭代前都会重新求值。
         startBlock(check);
         conditionalBranch(truthValue(ctx.expression()), loop, exit);
 
@@ -400,12 +416,14 @@ public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
 
     @Override
     public Operand visitAssignment(Splc.AssignmentContext ctx) {
+        // 先求左侧地址，再求右侧的值。写入后返回该值，支持链式赋值。
         Address destination = (Address) visit(ctx.expression(0));
         Value assigned = value(ctx.expression(1));
         store(assigned, destination);
         return assigned;
     }
 
+    // 复合对象访问。每次下标或成员访问推进一层，并保留子对象的类型。
     @Override
     public Operand visitIndex(Splc.IndexContext ctx) {
         Address base = addressForAccess(visit(ctx.expression(0)));
@@ -421,6 +439,7 @@ public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
         return elementAddress(base, field.type(), "i32 " + field.index());
     }
 
+    // 函数调用。实参从左到右求值，形参类型决定传值还是传地址。
     @Override
     public Operand visitCall(Splc.CallContext ctx) {
         String name = ctx.Identifier().getText();
@@ -446,6 +465,7 @@ public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
             + "(" + arguments + ")"));
     }
 
+    // 整数运算。幂运算调用运行时，比较和逻辑非的结果转换为 SPL 整数 0 或 1。
     @Override
     public Operand visitUnary(Splc.UnaryContext ctx) {
         Value operand = value(ctx.expression());
@@ -483,6 +503,7 @@ public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
         return opcode.startsWith("icmp ") ? booleanToInt(computed) : new Value(INT, computed);
     }
 
+    // 逻辑短路。只有需要时才进入右侧求值块，汇合后用 phi 选择结果。
     @Override
     public Operand visitLogical(Splc.LogicalContext ctx) {
         String left = truthValue(ctx.expression(0));
@@ -494,7 +515,7 @@ public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
 
         startBlock(rightBlock);
         String right = truthValue(ctx.expression(1));
-        // A nested logical expression can finish in a different block from where it started.
+        // 嵌套短路可能在新块结束，phi 须引用右侧求值实际结束的块。
         String rightEnd = currentBlock;
         terminate("br label %" + merge);
 
