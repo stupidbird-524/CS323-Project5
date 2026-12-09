@@ -25,7 +25,9 @@ expressionStatement: expression SEMI;
 argumentList: expression (COMMA expression)*;
 
 // 左递归分支的顺序决定运算符优先级，幂运算和赋值为右结合。
-// 分支标签对应 IRGenerator 中负责翻译该表达式的访问方法。
+// 标签 #Binary、#Assignment、#Index、#Member、#Logical 分别分派到同名 visit 方法。
+// op= 将运算符 token 存入 ctx.op，visitBinary 据此区分 +、- 等操作。
+// 例如 3 - 4 * 2 解析为 3 - (4 * 2)，遍历右子树时先生成 mul，再生成 sub。
 expression
  : Number                                         # IntegerLiteral
  | Identifier LPAREN argumentList? RPAREN         # Call
