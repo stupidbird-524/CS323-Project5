@@ -24,12 +24,15 @@ public final class Main {
     }
 
     private static String translate(String source) {
+        // SplLexer 对源码字符流做词法分析，生成 token。
         SplLexer lexer = new SplLexer(CharStreams.fromString(source));
         lexer.removeErrorListeners();
         lexer.addErrorListener(new StrictErrors());
+        // Splc 从 CommonTokenStream 读取 token，按 program 规则生成语法树。
         Splc parser = new Splc(new CommonTokenStream(lexer));
         parser.removeErrorListeners();
         parser.addErrorListener(new StrictErrors());
+        // 获取语法树根节点，交给 IRGenerator 生成模块的 LLVM IR 文本。
         Splc.ProgramContext tree = parser.program();
         return new IRGenerator().generate(tree);
     }

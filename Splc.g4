@@ -1,7 +1,7 @@
 parser grammar Splc;
 options { tokenVocab=SplLexer; }
 
-// 程序由结构体、函数和全局变量的定义组成。
+// 从 program 读取顶层定义直到 EOF，返回整棵语法树的根节点 ProgramContext。
 program: globalDef* EOF;
 globalDef: structDef | functionDef | globalVarDef;
 structDef: STRUCT Identifier LBRACE fieldDef* RBRACE SEMI;
@@ -24,10 +24,8 @@ returnStatement: RETURN expression SEMI;
 expressionStatement: expression SEMI;
 argumentList: expression (COMMA expression)*;
 
-// 左递归分支的顺序决定运算符优先级，幂运算和赋值为右结合。
-// 标签 #Binary、#Assignment、#Index、#Member、#Logical 分别分派到同名 visit 方法。
-// op= 将运算符 token 存入 ctx.op，visitBinary 据此区分 +、- 等操作。
-// 例如 3 - 4 * 2 解析为 3 - (4 * 2)，遍历右子树时先生成 mul，再生成 sub。
+// ANTLR 用 #Binary、#Assignment、#Logical 等标签生成对应的 Context 和 Visitor 方法。
+// 左递归分支按优先级从高到低排列，<assoc=right> 指定幂运算和赋值为右结合。
 expression
  : Number                                         # IntegerLiteral
  | Identifier LPAREN argumentList? RPAREN         # Call
@@ -35,6 +33,7 @@ expression
  | LPAREN expression RPAREN                       # Parenthesized
  | expression LBRACK expression RBRACK            # Index
  | expression DOT Identifier                      # Member
+ // op= 把运算符 token 存入 ctx.op。共用标签的 Visitor 据此区分具体运算。
  | <assoc=right> expression op=POW expression      # Binary
  | op=(PLUS | MINUS | NOT) expression              # Unary
  | expression op=(MUL | DIV | MOD) expression      # Binary
