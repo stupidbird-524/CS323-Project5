@@ -32,7 +32,7 @@ public final class ValueRangeAnalysis {
             for (BasicBlock bb : fn.getBlocks()) {
                 for (Instruction inst : bb.getInstructions()) {
                     if (inst.getType() != IntType.I32 || nonNegative.contains(inst)) continue;
-                    if (proveNonNegative(inst, fn)) {
+                    if (proveNonNegative(inst)) {
                         nonNegative.add(inst);
                         changed = true;
                     }
@@ -48,7 +48,7 @@ public final class ValueRangeAnalysis {
         return nonNegative.contains(v);
     }
 
-    private boolean proveNonNegative(Instruction inst, Function fn) {
+    private boolean proveNonNegative(Instruction inst) {
         if (inst instanceof CastInst cast && cast.getOp() == CastInst.Op.ZEXT) {
             return cast.getSrc().getType() == IntType.I1 || cast.getSrc().getType() == IntType.I8;
         }
@@ -57,6 +57,7 @@ public final class ValueRangeAnalysis {
             Value l = bin.getLhs();
             Value r = bin.getRhs();
             return switch (op) {
+                case ADD -> isBoundedStepAddNonNegative(bin);
                 case AND -> isNonNegative(l) || isNonNegative(r);
                 case OR, XOR -> isNonNegative(l) && isNonNegative(r);
                 case LSHR -> isNonNegative(l) || (r instanceof ConstInt c && (c.getI32() & 31) >= 1);
@@ -70,7 +71,6 @@ public final class ValueRangeAnalysis {
             return isNonNegative(sel.getTrueVal()) && isNonNegative(sel.getFalseVal());
         }
         if (inst instanceof PhiInst phi) {
-            // 情况 1：所有前驱输入皆非负
             boolean allNonNeg = phi.getNumIncoming() > 0;
             for (int i = 0; i < phi.getNumIncoming(); i++) {
                 Value v = phi.getIncomingValue(i);
@@ -81,48 +81,93 @@ public final class ValueRangeAnalysis {
                 }
             }
             if (allNonNeg) return true;
-
-            // 情况 2：经典单步递增计数循环归纳变量 phi = [init >= 0, pre], [phi + 1, latch] 且受 phi < bound 保护
-            return isBoundedPositiveInductionPhi(phi, fn);
+            return isBoundedPositiveInductionPhi(phi);
         }
         return false;
     }
 
-    private boolean isBoundedPositiveInductionPhi(PhiInst phi, Function fn) {
+    private boolean isBoundedStepAddNonNegative(BinaryInst add) {
+        if (add.getOp() != Op.ADD || !(add.getRhs() instanceof ConstInt c)) return false;
+        int k = c.getI32();
+        if (k <= 0 || k > 64) return false;
+        if (!(add.getLhs() instanceof PhiInst phi)) return false;
+        if (!isNonNegative(phi)) return false;
+
+        BasicBlock phiBlock = phi.getParent();
+        if (phiBlock.getTerminator() instanceof CondBrInst cbr && cbr.getCond() instanceof ICmpInst cmp
+                && cmp.getLhs() == phi && add.getParent() != cbr.getFalseTarget()) {
+            if (isSafeUpperBound(cmp, k)) {
+                return true;
+            }
+        }
+        return isBoundedPositiveInductionPhi(phi) && getInductionStep(phi) == k;
+    }
+
+    private int getInductionStep(PhiInst phi) {
+        if (phi.getNumIncoming() != 2) return -1;
+        for (int i = 0; i < 2; i++) {
+            Value v = phi.getIncomingValue(i);
+            if (v instanceof BinaryInst b && b.getOp() == Op.ADD && b.getLhs() == phi
+                    && b.getRhs() instanceof ConstInt c && c.getI32() > 0) {
+                return c.getI32();
+            }
+        }
+        return -1;
+    }
+
+    private boolean isBoundedPositiveInductionPhi(PhiInst phi) {
         if (phi.getNumIncoming() != 2) return false;
         Value init = null;
+        BasicBlock preBlock = null;
         BinaryInst stepAdd = null;
         for (int i = 0; i < 2; i++) {
             Value v = phi.getIncomingValue(i);
             if (v instanceof BinaryInst b && b.getOp() == Op.ADD && b.getLhs() == phi
-                    && b.getRhs() instanceof ConstInt c && c.getI32() == 1) {
+                    && b.getRhs() instanceof ConstInt c && c.getI32() > 0 && c.getI32() <= 64) {
                 stepAdd = b;
             } else {
                 init = v;
+                preBlock = phi.getIncomingBlock(i);
             }
         }
         if (init == null || stepAdd == null || !isNonNegative(init)) return false;
+        int step = ((ConstInt) stepAdd.getRhs()).getI32();
 
-        // 确认 stepAdd 只在某个受 phi < bound 支配/守卫的条件跳转真分支后执行（无 32 位上溢到负数）
+        // 1. 顶检循环：header 判断 phi < bound
         BasicBlock phiBlock = phi.getParent();
-        if (phiBlock.getTerminator() instanceof CondBrInst cbr && cbr.getCond() instanceof ICmpInst cmp) {
-            if (cmp.getLhs() == phi && (cmp.getPred() == Pred.SLT
-                    || (cmp.getPred() == Pred.SLE && cmp.getRhs() instanceof ConstInt bc && bc.getI32() < Integer.MAX_VALUE))) {
-                // 确认 stepAdd 所在块可达自 trueTarget，且 falseTarget 退出循环
-                BasicBlock t = cbr.getTrueTarget();
-                if (t == stepAdd.getParent() || (phiBlock != stepAdd.getParent() && stepAdd.getParent() != cbr.getFalseTarget())) {
-                    return true;
-                }
+        if (phiBlock.getTerminator() instanceof CondBrInst cbr && cbr.getCond() instanceof ICmpInst cmp
+                && cmp.getLhs() == phi && stepAdd.getParent() != cbr.getFalseTarget()) {
+            if (isSafeUpperBound(cmp, step)) {
+                return true;
             }
         }
-        // 也支持循环旋转后的 latch 检查: latch 块条件是 stepAdd < bound 且回边跳回 phiBlock
+
+        // 2. 旋转循环：latch 判断 stepAdd < bound 且 preBlock 入口已校验初值满足同谓词
         BasicBlock latch = stepAdd.getParent();
         if (latch.getTerminator() instanceof CondBrInst cbr && cbr.getTrueTarget() == phiBlock
                 && cbr.getCond() instanceof ICmpInst cmp && cmp.getLhs() == stepAdd) {
-            if (cmp.getPred() == Pred.SLT
-                    || (cmp.getPred() == Pred.SLE && cmp.getRhs() instanceof ConstInt bc && bc.getI32() < Integer.MAX_VALUE)) {
+            if (isSafeUpperBound(cmp, step) && preBlock != null
+                    && preBlock.getTerminator() instanceof CondBrInst preCbr
+                    && preCbr.getTrueTarget() == phiBlock
+                    && preCbr.getCond() instanceof ICmpInst preCmp
+                    && preCmp.getPred() == cmp.getPred()
+                    && preCmp.getLhs().equals(init)
+                    && preCmp.getRhs().equals(cmp.getRhs())) {
                 return true;
             }
+        }
+        return false;
+    }
+
+    private static boolean isSafeUpperBound(ICmpInst cmp, int step) {
+        if (cmp.getPred() == Pred.SLT && step == 1) {
+            return true;
+        }
+        if (cmp.getPred() == Pred.SLT && cmp.getRhs() instanceof ConstInt bc) {
+            return (long) bc.getI32() - 1L + step <= Integer.MAX_VALUE;
+        }
+        if (cmp.getPred() == Pred.SLE && cmp.getRhs() instanceof ConstInt bc) {
+            return (long) bc.getI32() + step <= Integer.MAX_VALUE;
         }
         return false;
     }

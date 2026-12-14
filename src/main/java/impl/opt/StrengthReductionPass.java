@@ -34,10 +34,19 @@ import java.util.List;
  * 4. 示例：x % 10 -> i64 乘魔数 0x66666667 + 右移 34 + 符号修正 + x - q*10，彻底消除 idiv。
  */
 public final class StrengthReductionPass implements IRPass {
+    private final boolean earlyCheapOnly;
+
+    public StrengthReductionPass() {
+        this(false);
+    }
+
+    public StrengthReductionPass(boolean earlyCheapOnly) {
+        this.earlyCheapOnly = earlyCheapOnly;
+    }
 
     @Override
     public String name() {
-        return "StrengthReduction";
+        return earlyCheapOnly ? "EarlyStrengthReduction" : "StrengthReduction";
     }
 
     @Override
@@ -151,6 +160,9 @@ public final class StrengthReductionPass implements IRPass {
                     return true;
                 }
             }
+            if (earlyCheapOnly) {
+                return false;
+            }
             // 一般有符号数：无分支偏置移位
             BinaryInst sign = new BinaryInst(Op.ASHR, IntType.I32, lhs, ConstInt.i32(31));
             BinaryInst bias = new BinaryInst(Op.LSHR, IntType.I32, sign, ConstInt.i32(32 - k));
@@ -182,7 +194,10 @@ public final class StrengthReductionPass implements IRPass {
             }
         }
 
-        // 2. 任意非 2 的幂常量 |C| >= 3：Granlund-Montgomery 64 位无符号魔数乘法
+        // 2. 任意非 2 的幂常量 |C| >= 3：Granlund-Montgomery 64 位无符号魔数乘法（仅在末尾阶段展开）
+        if (earlyCheapOnly) {
+            return false;
+        }
         long[] ms = computeMagicUnsigned32(absC);
         long magicU = ms[0];
         int shift = (int) ms[1];
@@ -257,7 +272,8 @@ public final class StrengthReductionPass implements IRPass {
                 call.removeFromParent();
                 return true;
             }
-            if (e <= 64) {
+            int maxPow = earlyCheapOnly ? 8 : 64;
+            if (e <= maxPow) {
                 // 内联最优二进制幂乘法链
                 Value result = null;
                 Value curPow = base;
@@ -283,6 +299,31 @@ public final class StrengthReductionPass implements IRPass {
                 call.removeFromParent();
                 return true;
             }
+        }
+
+        if (earlyCheapOnly) {
+            if (base instanceof ConstInt bc) {
+                int a = bc.getI32();
+                if (a == 1) {
+                    ICmpInst nonNeg = new ICmpInst(Pred.SGE, exp, ConstInt.i32(0));
+                    CastInst res = new CastInst(CastInst.Op.ZEXT, IntType.I32, nonNeg);
+                    bb.insertBefore(call, nonNeg);
+                    bb.insertBefore(call, res);
+                    fn.replaceAllUsesWith(call, res);
+                    call.removeFromParent();
+                    return true;
+                }
+                if (a == 0) {
+                    ICmpInst isZero = new ICmpInst(Pred.EQ, exp, ConstInt.i32(0));
+                    CastInst res = new CastInst(CastInst.Op.ZEXT, IntType.I32, isZero);
+                    bb.insertBefore(call, isZero);
+                    bb.insertBefore(call, res);
+                    fn.replaceAllUsesWith(call, res);
+                    call.removeFromParent();
+                    return true;
+                }
+            }
+            return false;
         }
 
         if (base instanceof ConstInt bc) {

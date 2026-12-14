@@ -60,14 +60,16 @@ public final class PassManager {
         pm.addPass(new ADCEPass());
         pm.addPass(new CFGSimplifyPass());
 
-        // 阶段 2：过程间优化（尾递归消除 + 函数内联 + 死函数消除）
+        // 阶段 2：过程间优化（尾递归消除 + IPCP 常量传播 + 函数内联 + 死函数消除）
         pm.addPass(new TailRecursionPass());
+        pm.addPass(new IPCPPass());
         pm.addPass(new InlinePass());
+        pm.addPass(new IPCPPass());
         pm.addPass(new CFGSimplifyPass());
         pm.addPass(new SROAPass());
         pm.addPass(new Mem2RegPass());
 
-        // 阶段 3：标量、内存、LICM 与无分支化不动点
+        // 阶段 3：标量、内存、LICM、循环外提分支(在 IfConversion 前) 与无分支化不动点
         for (int r = 0; r < 2; r++) {
             pm.addPass(new SCCPPass());
             pm.addPass(new InstCombinePass());
@@ -77,24 +79,32 @@ public final class PassManager {
             pm.addPass(new Mem2RegPass());
             pm.addPass(new LICMPass());
             pm.addPass(new Mem2RegPass());
+            pm.addPass(new LoopUnswitchPass());
             pm.addPass(new IfConversionPass());
             pm.addPass(new CFGSimplifyPass());
             pm.addPass(new ADCEPass());
         }
 
-        // 阶段 4：循环旋转与循环展开（含展开后标量/GVN清理）
+        // 阶段 4：循环前廉价算术削弱、循环旋转、自适应展开与展开后地址复用
+        pm.addPass(new StrengthReductionPass(true));
+        pm.addPass(new InstCombinePass());
+        pm.addPass(new GVNPass());
+        pm.addPass(new ADCEPass());
+        pm.addPass(new DivRemCombinePass());
         pm.addPass(new LICMPass.LoopRotatePass());
         pm.addPass(new CFGSimplifyPass());
         pm.addPass(new LoopUnrollPass());
         pm.addPass(new CFGSimplifyPass());
+        pm.addPass(new GEPOffsetReusePass());
         pm.addPass(new SCCPPass());
         pm.addPass(new InstCombinePass());
         pm.addPass(new GVNPass());
         pm.addPass(new MemoryOptPass());
         pm.addPass(new ADCEPass());
 
-        // 阶段 5：面向 -O0 后端的强度削弱与收尾清理
-        pm.addPass(new StrengthReductionPass());
+        // 阶段 5：面向 -O0 后端的完整强度削弱与收尾清理
+        pm.addPass(new DivRemCombinePass());
+        pm.addPass(new StrengthReductionPass(false));
         pm.addPass(new InstCombinePass());
         pm.addPass(new GVNPass());
         pm.addPass(new ADCEPass());

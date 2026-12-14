@@ -309,8 +309,9 @@ public final class AliasAnalysis {
                             changed = true;
                         }
 
-                        // 将 callee 对某数组形参的读写映射到 caller 传入的实参对象
-                        for (int idx : calleeInfo.writtenParamIndices) {
+                        // 将 callee 对某数组形参的读写映射到 caller 传入的实参对象（快照防止自递归时并发修改）
+                        List<Integer> calleeWritten = new ArrayList<>(calleeInfo.writtenParamIndices);
+                        for (int idx : calleeWritten) {
                             if (idx < call.getNumArgs()) {
                                 Value base = underlyingObject(call.getArg(idx));
                                 if (base instanceof GlobalVar gv && callerInfo.writtenGlobals.add(gv)) {
@@ -325,7 +326,8 @@ public final class AliasAnalysis {
                                 }
                             }
                         }
-                        for (int idx : calleeInfo.readParamIndices) {
+                        List<Integer> calleeRead = new ArrayList<>(calleeInfo.readParamIndices);
+                        for (int idx : calleeRead) {
                             if (idx < call.getNumArgs()) {
                                 Value base = underlyingObject(call.getArg(idx));
                                 if (base instanceof GlobalVar gv && callerInfo.readGlobals.add(gv)) {

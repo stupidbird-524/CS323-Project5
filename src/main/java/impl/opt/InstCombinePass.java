@@ -376,7 +376,9 @@ public final class InstCombinePass implements IRPass {
 
     private Value simplifyGEP(GetElementPtrInst gep, BasicBlock bb) {
         if (gep.getBasePtr() instanceof GetElementPtrInst inner) {
-            if (gep.getNumIndices() >= 2
+            // 仅在同一基本块内合并 GEP 链，保留由 LICM 外提至外部块（如 preheader）的行基址 GEP
+            if (inner.getParent() == bb
+                    && gep.getNumIndices() >= 2
                     && gep.getIndex(0) instanceof ConstInt c0 && c0.isZero()
                     && inner.getResultPointeeType().equals(gep.getSourceType())) {
                 List<Value> mergedIndices = new ArrayList<>(inner.getNumIndices() + gep.getNumIndices() - 1);

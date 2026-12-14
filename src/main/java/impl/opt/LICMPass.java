@@ -3,6 +3,7 @@ package impl.opt;
 import impl.analysis.AliasAnalysis;
 import impl.analysis.AliasAnalysis.AliasResult;
 import impl.analysis.AliasAnalysis.SideEffectInfo;
+import impl.analysis.DominatorTree;
 import impl.analysis.LoopInfo;
 import impl.analysis.LoopInfo.Loop;
 import impl.ir.BasicBlock;
@@ -22,7 +23,10 @@ import impl.ir.Instruction.MemSetInst;
 import impl.ir.Instruction.PhiInst;
 import impl.ir.Instruction.StoreInst;
 import impl.ir.Module;
+import impl.ir.Type;
+import impl.ir.Type.ArrayType;
 import impl.ir.Type.IntType;
+import impl.ir.Type.StructType;
 import impl.ir.Value;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -150,7 +154,7 @@ public final class LICMPass implements IRPass {
                     }
                     if (!operandsLoopInvariant(inst, loop)) continue;
 
-                    if (isSafeInvariantPure(inst, sideEffects)) {
+                    if (isSafeInvariantPure(inst, loop, sideEffects)) {
                         bb.removeInst(inst);
                         preheader.addBeforeTerminator(inst);
                         roundChanged = true;
@@ -165,7 +169,71 @@ public final class LICMPass implements IRPass {
                     }
                 }
             }
+            // 对多维 GEP（如 &mat[i][j]）：若存在可外提的不变行前缀，拆出前缀 GEP 外提至 preheader
+            if (!roundChanged) {
+                roundChanged |= splitAndHoistPrefixGEPs(loop, preheader);
+                changed |= roundChanged;
+            }
         } while (roundChanged);
+        return changed;
+    }
+
+    private boolean splitAndHoistPrefixGEPs(Loop loop, BasicBlock preheader) {
+        boolean changed = false;
+        for (BasicBlock bb : new ArrayList<>(loop.getBody())) {
+            for (Instruction inst : new ArrayList<>(bb.getInstructions())) {
+                if (!(inst instanceof GetElementPtrInst gep)) continue;
+                if (gep.getNumIndices() < 3) continue;
+                Value base = gep.getBasePtr();
+                if (base instanceof Instruction def && loop.getBody().contains(def.getParent())) continue;
+                if (!(gep.getIndex(0) instanceof ConstInt c0 && c0.isZero())) continue;
+
+                int prefixLast = 0;
+                for (int i = 1; i < gep.getNumIndices() - 1; i++) {
+                    Value idx = gep.getIndex(i);
+                    if (idx instanceof Instruction def && loop.getBody().contains(def.getParent())) {
+                        break;
+                    }
+                    prefixLast = i;
+                }
+                if (prefixLast < 1) continue;
+
+                Type subType = gep.getSourceType();
+                boolean validType = true;
+                List<Value> prefixIndices = new ArrayList<>(prefixLast + 1);
+                prefixIndices.add(c0);
+                for (int i = 1; i <= prefixLast; i++) {
+                    Value idx = gep.getIndex(i);
+                    prefixIndices.add(idx);
+                    if (subType instanceof ArrayType at) {
+                        subType = at.element();
+                    } else if (subType instanceof StructType st && idx instanceof ConstInt ci
+                            && ci.getI32() >= 0 && ci.getI32() < st.getFields().size()) {
+                        subType = st.fieldAt(ci.getI32()).type();
+                    } else {
+                        validType = false;
+                        break;
+                    }
+                }
+                if (!validType) continue;
+
+                GetElementPtrInst prefixGep = new GetElementPtrInst(
+                        gep.getSourceType(), subType, base, prefixIndices);
+                preheader.addBeforeTerminator(prefixGep);
+
+                List<Value> suffixIndices = new ArrayList<>(gep.getNumIndices() - prefixLast);
+                suffixIndices.add(ConstInt.i32(0));
+                for (int i = prefixLast + 1; i < gep.getNumIndices(); i++) {
+                    suffixIndices.add(gep.getIndex(i));
+                }
+                GetElementPtrInst suffixGep = new GetElementPtrInst(
+                        subType, gep.getResultPointeeType(), prefixGep, suffixIndices);
+                bb.insertBefore(gep, suffixGep);
+                bb.getParent().replaceAllUsesWith(gep, suffixGep);
+                gep.removeFromParent();
+                changed = true;
+            }
+        }
         return changed;
     }
 
@@ -178,16 +246,50 @@ public final class LICMPass implements IRPass {
         return true;
     }
 
-    private static boolean isSafeInvariantPure(Instruction inst, Map<Function, SideEffectInfo> sideEffects) {
+    private static boolean isSafeInvariantPure(Instruction inst, Loop loop, Map<Function, SideEffectInfo> sideEffects) {
         if (inst instanceof BinaryInst bin) {
             if (!bin.getOp().mayTrap()) return true;
             return bin.getRhs() instanceof ConstInt rc && rc.getI32() != 0 && rc.getI32() != -1;
         }
         if (inst instanceof CallInst call) {
-            SideEffectInfo info = sideEffects.get(call.getCallee());
-            return info != null && info.isPure();
+            Function callee = call.getCallee();
+            if ("__spl_pow".equals(callee.getName())) return true;
+            SideEffectInfo info = sideEffects.get(callee);
+            if (info == null || !info.isPure()) return false;
+            // 若调用位于循环头且在分支之前（每次进入循环必执行一次），或已证明绝对可终止且无陷阱才允许外提
+            if (call.getParent() == loop.getHeader()) return true;
+            return isProvablyTotalPureFunction(callee, sideEffects, new HashSet<>());
         }
         return inst.isPure();
+    }
+
+    private static boolean isProvablyTotalPureFunction(Function fn, Map<Function, SideEffectInfo> sideEffects,
+                                                       Set<Function> visiting) {
+        if (fn.isDeclaration()) return "__spl_pow".equals(fn.getName());
+        SideEffectInfo info = sideEffects.get(fn);
+        if (info == null || !info.isPure() || info.isRecursive) return false;
+        if (!visiting.add(fn)) return false;
+        if (!new LoopInfo(fn).getLoopsInnermostFirst().isEmpty()) {
+            visiting.remove(fn);
+            return false;
+        }
+        for (BasicBlock bb : fn.getBlocks()) {
+            for (Instruction inst : bb.getInstructions()) {
+                if (inst instanceof BinaryInst bin && bin.getOp().mayTrap()) {
+                    if (!(bin.getRhs() instanceof ConstInt rc && rc.getI32() != 0 && rc.getI32() != -1)) {
+                        visiting.remove(fn);
+                        return false;
+                    }
+                } else if (inst instanceof CallInst inner) {
+                    if (!isProvablyTotalPureFunction(inner.getCallee(), sideEffects, visiting)) {
+                        visiting.remove(fn);
+                        return false;
+                    }
+                }
+            }
+        }
+        visiting.remove(fn);
+        return true;
     }
 
     private static boolean isSafeSpeculativeLoad(LoadInst load, Loop loop) {
@@ -450,7 +552,26 @@ public final class LICMPass implements IRPass {
 
             Map<BasicBlock, List<BasicBlock>> preds = fn.computePredecessors();
             List<BasicBlock> exitPreds = preds.getOrDefault(exitTarget, List.of());
-            if (exitPreds.size() != 1 || exitPreds.get(0) != header) return false;
+            if (!exitPreds.contains(header)) return false;
+
+            // 若多个循环或分支共享同一 exitTarget（例如 LoopUnswitch 后），先为当前循环建立独立出口块
+            if (exitPreds.size() > 1) {
+                DominatorTree preDom = new DominatorTree(fn);
+                if (preDom.dominates(header, exitTarget)) {
+                    return false;
+                }
+                BasicBlock dedicatedExit = new BasicBlock("loop.exit");
+                fn.insertBlockBefore(exitTarget, dedicatedExit);
+                header.replaceSuccessor(exitTarget, dedicatedExit);
+                dedicatedExit.addInst(new BrInst(exitTarget));
+                for (Loop anc = loop.getParent(); anc != null; anc = anc.getParent()) {
+                    anc.getBody().add(dedicatedExit);
+                }
+                for (PhiInst phi : exitTarget.getPhis()) {
+                    phi.replaceIncomingBlock(header, dedicatedExit);
+                }
+                exitTarget = dedicatedExit;
+            }
 
             // header 只能含 Phi 及 <= 10 条纯无陷阱指令，且非 Phi 指令不能被循环体使用
             List<Instruction> headerNonPhis = new ArrayList<>();
@@ -477,8 +598,48 @@ public final class LICMPass implements IRPass {
             BasicBlock preheader = ensurePreheader(fn, loop);
             if (preheader == null) return false;
 
-            // 构造 preheader 与 latch 的值重映射表
+            // 先检查：若 header 定义的值被循环外使用，使用点要么被 exitTarget 支配（由 exitPhi 接管），
+            // 要么为 header Phi 且被 bodyTarget 支配（早退分支，旋转后仍由 header 支配）。其余情况拒绝旋转。
+            DominatorTree dom = new DominatorTree(fn);
             List<PhiInst> headerPhis = header.getPhis();
+            Set<Instruction> headerPhiSet = new HashSet<>(headerPhis);
+            Set<Instruction> headerDefs = new LinkedHashSet<>(headerPhis);
+            headerDefs.addAll(headerNonPhis);
+            Map<Value, Set<Instruction>> useMap = fn.buildUseMap();
+
+            record PhiEdgeUse(PhiInst phi, int incomingIdx) {}
+            Map<Instruction, List<Instruction>> exitNormalUsers = new HashMap<>();
+            Map<Instruction, List<PhiEdgeUse>> exitPhiUsers = new HashMap<>();
+
+            for (Instruction def : headerDefs) {
+                for (Instruction u : useMap.getOrDefault(def, Set.of())) {
+                    if (loop.getBody().contains(u.getParent())) continue;
+                    if (u instanceof PhiInst phi) {
+                        for (int i = 0; i < phi.getNumIncoming(); i++) {
+                            if (phi.getIncomingValue(i) != def) continue;
+                            BasicBlock inBB = phi.getIncomingBlock(i);
+                            if (inBB == header && phi.getParent() == exitTarget) {
+                                // exitTarget 已有 Phi 来自 header 的边将在下面专门更新
+                                continue;
+                            }
+                            if (dom.dominates(exitTarget, inBB)) {
+                                exitPhiUsers.computeIfAbsent(def, k -> new ArrayList<>()).add(new PhiEdgeUse(phi, i));
+                            } else if (!(headerPhiSet.contains(def) && dom.dominates(bodyTarget, inBB))) {
+                                return false;
+                            }
+                        }
+                    } else {
+                        BasicBlock useBB = u.getParent();
+                        if (dom.dominates(exitTarget, useBB)) {
+                            exitNormalUsers.computeIfAbsent(def, k -> new ArrayList<>()).add(u);
+                        } else if (!(headerPhiSet.contains(def) && dom.dominates(bodyTarget, useBB))) {
+                            return false;
+                        }
+                    }
+                }
+            }
+
+            // 构造 preheader 与 latch 的值重映射表
             Map<Value, Value> initMap = new HashMap<>();
             Map<Value, Value> backMap = new HashMap<>();
             for (PhiInst phi : headerPhis) {
@@ -502,8 +663,6 @@ public final class LICMPass implements IRPass {
             Value condBack = backMap.getOrDefault(cbr.getCond(), cbr.getCond());
 
             // 若 exitTarget 或后续块使用了 header 中定义的值，在 exitTarget 顶部建 Phi 汇合
-            Set<Instruction> headerDefs = new LinkedHashSet<>(headerPhis);
-            headerDefs.addAll(headerNonPhis);
             Map<Value, PhiInst> exitRewrittenPhis = new HashMap<>();
 
             // 先更新 exitTarget 已有的 Phi（将来自 header 的条目拆为 preheader 与 latch）
@@ -516,27 +675,25 @@ public final class LICMPass implements IRPass {
                 }
             }
 
-            // 扫描所有循环外指令对 headerDefs 的直接引用（不包括已更新的 exitTarget Phis）
-            Map<Value, Set<Instruction>> useMap = fn.buildUseMap();
+            // 仅将真正经由 exitTarget 到达的循环外使用改写为 exitPhi；早退分支保留对 header Phi 的直接引用
+            final BasicBlock exitPhiTarget = exitTarget;
             for (Instruction def : headerDefs) {
-                Set<Instruction> users = useMap.getOrDefault(def, Set.of());
-                List<Instruction> outsideUsers = new ArrayList<>();
-                for (Instruction u : users) {
-                    if (!loop.getBody().contains(u.getParent())) {
-                        outsideUsers.add(u);
-                    }
+                List<Instruction> normUsers = exitNormalUsers.getOrDefault(def, List.of());
+                List<PhiEdgeUse> phiUsers = exitPhiUsers.getOrDefault(def, List.of());
+                if (normUsers.isEmpty() && phiUsers.isEmpty()) continue;
+
+                PhiInst exitPhi = exitRewrittenPhis.computeIfAbsent(def, k -> {
+                    PhiInst p = new PhiInst(def.getType());
+                    p.addIncoming(preheader, initMap.getOrDefault(def, def));
+                    p.addIncoming(latch, backMap.getOrDefault(def, def));
+                    exitPhiTarget.addFirst(p);
+                    return p;
+                });
+                for (Instruction u : normUsers) {
+                    u.replaceOperand(def, exitPhi);
                 }
-                if (!outsideUsers.isEmpty()) {
-                    PhiInst exitPhi = exitRewrittenPhis.computeIfAbsent(def, k -> {
-                        PhiInst p = new PhiInst(def.getType());
-                        p.addIncoming(preheader, initMap.getOrDefault(def, def));
-                        p.addIncoming(latch, backMap.getOrDefault(def, def));
-                        exitTarget.addFirst(p);
-                        return p;
-                    });
-                    for (Instruction u : outsideUsers) {
-                        u.replaceOperand(def, exitPhi);
-                    }
+                for (PhiEdgeUse pe : phiUsers) {
+                    pe.phi().setOperand(pe.incomingIdx(), exitPhi);
                 }
             }
 
