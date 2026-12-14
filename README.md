@@ -1,89 +1,41 @@
-# CS323 Project 5 — SPL → LLVM IR（Student Starter v9）
+# CS323 Project 6 · SPL 编译优化
 
-本项目根据 SPL 源程序生成 LLVM IR，通过 LLVM Verifier、Clang 和固定 Runtime 运行，并按照可执行程序的实际输出评分。**评测不要求生成与教师相同的 IR 文本，也不强制使用指定的 IR Builder。**
+本工程沿用 Project 5 的构建框架和公开测试。提交入口是 `IRGenerator.generate(Splc.ProgramContext)`。优化在 Java Visitor 生成 LLVM IR 时完成。测试脚本用 LLVM 19 验证模块，再用 Clang 19 的 `-O0` 编译运行。
 
-## 学生可修改的文件
+## 从一个循环理解实现
 
-- `Splc.g4`：可修改 Parser 规则的组织形式、为 Alternative 添加 `#Label`、为运算符添加 `op=`；不得改变 SPL 语言定义、优先级、结合性或 token 规则，保留 `grammar Splc` 与 `program` 入口。
-- `src/main/java/impl/**/*.java`：自行实现 `IRGenerator` 和可选辅助类。必须保留 `new IRGenerator().generate(Splc.ProgramContext) -> String` 接口。
+以 `int i = 0; while (i < n) { i = i + 1; }` 为例，Project 5 给 `i` 分配栈槽，每轮读取旧值、计算并写回。Project 6 用一个 `LocalInt` 对象标识这次声明，在 `locals` 表中保存当前路径上它的值。赋值更新这张表，读取直接取得对应的常量或 SSA 名称。进入内层块时，同名变量有自己的绑定。SPL 的整数参数按值传递，函数不能通过参数修改调用方的局部整数。数组参数可能指向同一段内存，因此数组、结构体和全局变量继续按地址访问。
 
-`SplLexer.g4`、`Main.java`、Runtime、Makefile、OJ 安装脚本均为固定 Framework；不属于提交内容。推荐使用 Week 11 所学的 ANTLR Visitor，Starter 默认的 `StringBuilder` 可删除或更换。
+`visitWhileStatement` 在进入循环之前生成第一次比较。第一次比较失败时，`i` 就是初值 0。进入循环后，循环体开头的 `phi` 根据实际前驱选择 0 或上一轮算出的 `i + 1`。循环体正常结束才执行下一次比较，比较为真就直接回到循环体。这样即使条件含有 `read()`、赋值或短路表达式，每次执行条件的时机和次数也与 SPL 一致。条件 IR 最多生成两份，以减少热路径上的跳转。循环体内直接返回的路径没有回边。
 
-## 项目结构
+`loopAssignments` 同时扫描循环条件和循环体，找出可能被赋值的外层整数。按名字扫描可能把内层同名变量的赋值也算进去，这只会让外层值多经过一个 `phi`。实际读写仍按词法作用域解析。
 
-```text
-Splc.g4                         可修改 Parser Grammar
-SplLexer.g4                     固定 Lexer
-src/main/java/impl/IRGenerator.java   学生代码生成器
-src/main/java/Main.java         固定编译与评测入口
-runtime/runtime.c               固定 read/write/pow 与 C main 调用 SPL main0
-examples/                       5 个最小 SPL + stdin + stdout 例子
-testcases/project5/in/          3 个公开正式测试输入文件
-testcases/project5/out/         3 个公开预期输出文件
-TESTDATA_FORMAT.md              输入/输出格式说明
-docs/Project5_LLVM_IR_Generation_v9.pdf  课程 Project 说明
-Makefile                        本地构建、测试、提交
-```
+## 分支和表达式
 
-## 构建与自测
+- **分支汇合**。在 `if` 两条路径分别保存局部变量的值。两边都能到达汇合点且值不同时，`mergeLocals` 才需要生成 `phi`。如果一边已经返回，后续语句直接使用另一边的值。`&&`、`||` 也按实际执行路径合并，所以短路跳过的赋值不会生效。
+- **整数运算**。`visitBinary` 先按源码顺序计算两个操作数，再折叠常量算术、简化加零和乘一等表达式。平方直接使用一次乘法，底数只求值一次。例如 `read() ^ 0` 仍会读取一次输入，然后产生常量 1。
+- **条件比较**。`truthValue` 直接把比较产生的 LLVM `i1` 用作分支条件。比较出现在普通表达式中时，仍转换成 SPL 所需的整数 0 或 1。
 
-要求 JDK 17+、ANTLR4 complete JAR、LLVM 19（`opt-19`、`clang-19`）、Python 3.10+ 与 Make。
+## 本机复现
+
+从本工程目录运行以下命令。换一台机器时，把 ANTLR 路径改成当地的 complete JAR。
 
 ```bash
-make help
-make build ANTLR_JAR=/usr/local/share/antlr/antlr.jar
-make test ANTLR_JAR=/usr/local/share/antlr/antlr.jar
-make test-public ANTLR_JAR=/usr/local/share/antlr/antlr.jar
-make check-data
-make ir SOURCE=examples/hello.spl
-make run SOURCE=examples/hello.spl STDIN=examples/hello.stdin
-make handin
-make clean
-```
-
-`make test` 运行 5 个简单例子及 30 组公开正式测试。Starter 的 `IRGenerator` 还没有实现，因此初始 `make test` **预期不会通过行为测试**；`make build` 仍应能编译。
-
-本地调试与正式评测中，生成程序每组输入的执行时限统一为 5 秒。
-
-## 公开测试 `.in/.out` 格式
-
-每个 `.in` 包含一份 SPL 源码和 N 组独立 stdin；第一行 `CASES N` 明确给出输入组数，后续用独占整行的特殊标记分隔：
-
-```text
-CASES 2
-=== SOURCE ===
-int main0() {
-    write(read() * 2);
-    return 0;
-}
-=== INPUT 1 ===
-10
-=== INPUT 2 ===
-20
-=== END ===
-```
-
-对应 `.out` 为直接可读的标准输出：
-
-```text
-CASES 2
-=== OUTPUT 1 ===
-20
-=== OUTPUT 2 ===
-40
-=== END ===
-```
-
-详细约束见 [TESTDATA_FORMAT.md](TESTDATA_FORMAT.md)。不需要统计字节数、进行 Base64 或十六进制编码。`make test` 会自动解析和比较，学生不需要在 `IRGenerator` 中处理测试协议。
-
-## 提交和评分
-
-```bash
+export ANTLR_JAR="$(realpath ../../week7/CS323-Compilers-2026F-Labs/libs/antlr-4.13.2-complete.jar)"
+make test
+make ir SOURCE=examples/loop.spl
 make handin
 ```
 
-生成 `submission.zip`，仅包含 `Splc.g4` 及 `src/main/java/impl/` 下的 Java 文件。**上传该 ZIP，不要上传整个 Starter ZIP。**
+本地共通过 36 组运行，包括 Project 5 的 5 个示例、30 组公开输入，以及新增的 `examples/ssa.spl`。新增示例同时检查零次迭代、嵌套循环、条件赋值、短路、同名变量和循环内返回。提交包只含 `Splc.g4` 和 `src/main/java/impl/IRGenerator.java`。
 
-正式评分共 10 份 SPL 程序，每份程序 10 组输入，每组 1 分，共 100 分。公开 3 份（30 分），隐藏 7 份（70 分）。同一份 SPL 仅编译一次，然后使用各组 stdin 独立运行。生成或 LLVM 编译失败时，该 SPL 的 10 组均不能得分；其他程序仍独立评测。
+## 本机性能对照
 
-Hydro 继续使用已部署的 `cs323project` 自定义语言接口：`submission.zip` → `oj-compile.sh submission.zip /usr/local/share/antlr/antlr.jar` → `project.jar` → `Main`。不要修改公共语言配置。
+两个自建循环都迭代 3000 万次，最后输出一个整数。把两个版本生成的 IR 分别用 Clang 19 的 `-O0` 与同一 runtime 链接，固定在同一个 CPU 核上运行十轮，每轮交换执行顺序。表中为可执行程序的平均 CPU 时间，两个版本的输出均与独立计算的结果一致。
+
+| 循环体 | Project 5 | Project 6 | 加速比 |
+| --- | ---: | ---: | ---: |
+| 平方和，逐轮累加 `i ^ 2` | 77.62 ms | 13.12 ms | 5.91× |
+| 整数递推，依次执行 `a = a + b`、`b = b + i`、`i = i + 1` | 18.96 ms | 13.78 ms | 1.38× |
+
+第一例同时受益于消除幂函数调用和循环优化，第二例只含加法与循环控制。官方 OJ 使用隐藏程序及配套的 C 基线，正式加速比需要在 OJ 上测得。

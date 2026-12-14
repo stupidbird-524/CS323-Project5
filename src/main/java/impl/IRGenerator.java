@@ -6,6 +6,9 @@ import generated.SplcBaseVisitor;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.Set;
 import java.util.List;
 import java.util.Map;
 import java.util.StringJoiner;
@@ -53,13 +56,45 @@ public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
 
     private record Field(int index, Type type) {}
 
-    // 表达式的结果可以是可直接计算的 Value，也可以是指向存储位置的 Address。
-    sealed interface Operand permits Value, Address {
+    // 表达式可以产生值、内存地址或局部整数绑定。
+    sealed interface Operand permits Value, Address, LocalInt {
         Type type();
+    }
+
+    // 每次声明创建独立的绑定，所以内外层的同名变量可以分别保存值。
+    private static final class LocalInt implements Operand {
+        public Type type() { return INT; }
+    }
+
+    // 当前路径上每个局部整数的最新 SSA 值。数组、字段和全局量仍通过地址访问。
+    private Map<LocalInt, Value> locals = new LinkedHashMap<>();
+    private record Edge(String block, Map<LocalInt, Value> values) {}
+
+    private Edge edge() {
+        return new Edge(currentBlock, new LinkedHashMap<>(locals));
+    }
+
+    // 在汇合块开头，只为两个可达前驱取值不同的变量生成 phi。
+    private void mergeLocals(Edge left, Edge right) {
+        if (left.block() == null || right.block() == null) {
+            locals = new LinkedHashMap<>(left.block() == null ? right.values() : left.values());
+            return;
+        }
+        locals = new LinkedHashMap<>(left.values());
+        locals.replaceAll((local, a) -> {
+            Value b = right.values().get(local);
+            if (a.equals(b)) return a;
+            return new Value(INT, result("phi i32 [ " + a.ir() + ", %" + left.block()
+                + " ], [ " + b.ir() + ", %" + right.block() + " ]"));
+        });
     }
 
     // ir() 返回值的 LLVM 文本，typed() 在值前加上 LLVM 类型。
     private record Value(Type type, String ir) implements Operand {
+        boolean isIntegerConstant() {
+            return type == INT && !ir.startsWith("%");
+        }
+
         String typed() {
             return type.llvm() + " " + ir;
         }
@@ -82,7 +117,7 @@ public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
     // 局部变量按作用域入栈，栈顶是当前词法作用域。
     private final Map<StructType, Map<String, Field>> structFields = new HashMap<>();
     private final Map<String, Address> globals = new HashMap<>();
-    private final Deque<Map<String, Address>> scopes = new ArrayDeque<>();
+    private final Deque<Map<String, Operand>> scopes = new ArrayDeque<>();
     private final Map<String, Function> functions = new HashMap<>();
     private int nextTemporary;
     private int nextLabel;
@@ -160,6 +195,7 @@ public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
         if (operand instanceof Address address) {
             return new Value(address.type(), result("load " + address.type().llvm() + ", " + address.typed()));
         }
+        if (operand instanceof LocalInt local) return locals.get(local);
         return (Value) operand;
     }
 
@@ -263,6 +299,7 @@ public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
         entryAllocations.setLength(0);
         body.setLength(0);
         // 将 entry 设为当前块，并压入函数作用域。
+        locals = new LinkedHashMap<>();
         currentBlock = "entry";
         scopes.push(new HashMap<>());
 
@@ -273,16 +310,12 @@ public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
             String incoming = "%arg" + index;
             String parameterName = parameters.get(index).variableDecl().Identifier().getText();
             formals.add(type.llvmParameter() + " " + incoming);
-            // 数组参数绑定传入地址，整数和结构体参数用 alloca 和 store 保存到局部空间。
-            Address address;
             if (type instanceof ArrayType) {
-                address = new Address(type, incoming);
+                scopes.peek().put(parameterName, new Address(type, incoming));
             } else {
-                address = allocate(type);
-                store(new Value(type, incoming), address);
+                Operand binding = declareLocal(parameterName, type);
+                assign(binding, new Value(type, incoming));
             }
-            // 将形参名称和对应地址登记到当前作用域。
-            scopes.peek().put(parameterName, address);
         }
         // 逐条翻译函数体语句，最外层语句与形参共用作用域。
         emitStatements(ctx.block());
@@ -339,8 +372,10 @@ public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
         scopes.push(new HashMap<>());
         // 翻译当前块内的语句。
         emitStatements(ctx);
-        // 弹出块作用域，恢复外层绑定的可见性。
-        scopes.pop();
+        // 退出作用域后，分支汇合只需考虑外层仍然存活的变量。
+        for (Operand binding : scopes.pop().values()) {
+            if (binding instanceof LocalInt local) locals.remove(local);
+        }
         return null;
     }
 
@@ -356,20 +391,26 @@ public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
         }
     }
 
+    private Operand declareLocal(String name, Type type) {
+        Operand binding = type == INT ? new LocalInt() : allocate(type);
+        scopes.peek().put(name, binding);
+        if (binding instanceof LocalInt local) locals.put(local, new Value(INT, "0"));
+        return binding;
+    }
+
+    private void assign(Operand destination, Value value) {
+        if (destination instanceof LocalInt local) locals.put(local, value);
+        else store(value, (Address) destination);
+    }
+
     @Override
     public Operand visitLocalVarDef(Splc.LocalVarDefContext ctx) {
-        // 从声明中取得变量的完整类型。
         Type type = declaredType(ctx.variableDecl());
-        // 用 alloca 为变量分配局部空间。
-        Address address = allocate(type);
-        // 将变量名称与地址登记到最内层作用域。
-        scopes.peek().put(ctx.variableDecl().Identifier().getText(), address);
-        // 计算初始化值，缺省时使用该类型的 zeroinitializer。
+        Operand binding = declareLocal(ctx.variableDecl().Identifier().getText(), type);
         Value initial = ctx.expression() == null
-            ? new Value(type, "zeroinitializer")
+            ? new Value(type, type == INT ? "0" : "zeroinitializer")
             : value(ctx.expression());
-        // 在声明处生成 store，每次执行到声明时都会重新初始化。
-        store(initial, address);
+        assign(binding, initial);
         return null;
     }
 
@@ -397,17 +438,22 @@ public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
         boolean hasElse = ctx.block().size() == 2;
         String elseBlock = hasElse ? label("if.else") : merge;
         // 生成条件跳转，结束当前基本块。
+        Edge before = edge();
         conditionalBranch(condition, thenBlock, elseBlock);
 
         // 开始基本块，并更新currentBlock，翻译分支。
         startBlock(thenBlock);
         visit(ctx.block(0));
+        Edge thenEnd = edge();
+        Edge elseEnd = before;
         boolean thenFallsThrough = branchIfOpen(merge);
 
         // 有 else 时翻译假分支，并在该分支仍开放时跳到汇合块。
         if (hasElse) {
+            locals = new LinkedHashMap<>(before.values());
             startBlock(elseBlock);
             visit(ctx.block(1));
+            elseEnd = edge();
             boolean elseFallsThrough = branchIfOpen(merge);
             // 两个分支均已终结时，省略没有前驱的汇合块。
             if (!thenFallsThrough && !elseFallsThrough) {
@@ -416,36 +462,72 @@ public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
         }
         // 开启汇合块，接着翻译 if 后的语句。
         startBlock(merge);
+        mergeLocals(thenEnd, elseEnd);
         return null;
+    }
+
+    // 循环头只需合并可能被赋值的外层变量。误匹配内层同名变量至多增加一个 phi。
+    private Set<LocalInt> loopAssignments(Splc.WhileStatementContext loop) {
+        Set<LocalInt> assigned = new LinkedHashSet<>();
+        new SplcBaseVisitor<Void>() {
+            @Override
+            public Void visitAssignment(Splc.AssignmentContext ctx) {
+                Splc.ExpressionContext lhs = ctx.expression(0);
+                while (lhs instanceof Splc.ParenthesizedContext parens) lhs = parens.expression();
+                if (lhs instanceof Splc.VariableContext var
+                        && lookup(var.Identifier().getText()) instanceof LocalInt local) {
+                    assigned.add(local);
+                }
+                return visitChildren(ctx);
+            }
+        }.visit(loop);
+        return assigned;
     }
 
     @Override
     public Operand visitWhileStatement(Splc.WhileStatementContext ctx) {
-        // 为条件检查、循环体和退出块分配标签。
-        String check = label("while.check");
         String loop = label("while.body");
         String exit = label("while.end");
-        // 进入循环时先跳到条件检查块。
-        terminate("br label %" + check);
+        // 入口先检查一次，保留零次迭代。后续检查放在循环尾，减少热路径上的块间跳转。
+        String firstTest = truthValue(ctx.expression());
+        Edge entry = edge();
+        conditionalBranch(firstTest, loop, exit);
 
-        // 求值并生成条件跳转，为真进入循环体，为假进入退出块。
-        startBlock(check);
-        conditionalBranch(truthValue(ctx.expression()), loop, exit);
-
-        // 开启循环体块并翻译其中的语句。
         startBlock(loop);
+        // 先预留循环携带值的结果名，循环尾生成完后再补齐 phi 的回边。
+        int headerPosition = body.length();
+        Map<LocalInt, String> phis = new LinkedHashMap<>();
+        for (LocalInt local : loopAssignments(ctx)) {
+            String name = temporary();
+            phis.put(local, name);
+            locals.put(local, new Value(INT, name));
+        }
         visit(ctx.block());
-        // 循环体执行完仍可继续时，回跳检查下一轮的条件。
-        branchIfOpen(check);
+        // return 已终结的路径没有下一轮检查，也不是退出块的前驱。
+        String nextTest = currentBlock == null ? null : truthValue(ctx.expression());
+        Edge back = edge();
+        if (nextTest != null) conditionalBranch(nextTest, loop, exit);
+        StringBuilder header = new StringBuilder();
+        phis.forEach((local, name) -> {
+            header.append("  ").append(name).append(" = phi i32 [ ")
+                .append(entry.values().get(local).ir()).append(", %").append(entry.block()).append(" ]");
+            if (back.block() != null) {
+                header.append(", [ ").append(back.values().get(local).ir())
+                    .append(", %").append(back.block()).append(" ]");
+            }
+            header.append('\n');
+        });
+        body.insert(headerPosition, header);
         // 开启退出块，接着翻译循环后的语句。
         startBlock(exit);
+        mergeLocals(entry, back);
         return null;
     }
 
     // 将整数文本包装为 i32 常量 Value。
     @Override
     public Operand visitIntegerLiteral(Splc.IntegerLiteralContext ctx) {
-        return new Value(INT, ctx.Number().getText());
+        return integer(new java.math.BigInteger(ctx.Number().getText()).intValue());
     }
 
     // 直接返回括号内表达式的 Operand，保留原有的值或地址。
@@ -456,31 +538,28 @@ public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
 
     @Override
     public Operand visitVariable(Splc.VariableContext ctx) {
-        // 从节点取得引用的变量名。
-        String name = ctx.Identifier().getText();
-        // 从最内层作用域向外查找，返回第一个匹配的地址。
-        for (Map<String, Address> scope : scopes) {
-            Address address = scope.get(name);
-            if (address != null) {
-                return address;
-            }
+        Operand variable = lookup(ctx.Identifier().getText());
+        if (variable == null) throw new IllegalArgumentException("Unknown variable " + ctx.getText());
+        return variable;
+    }
+
+    private Operand lookup(String name) {
+        for (Map<String, Operand> scope : scopes) {
+            Operand variable = scope.get(name);
+            if (variable != null) return variable;
         }
         // 局部查找未命中时，查全局变量表并返回其地址。
-        Address address = globals.get(name);
-        if (address == null) {
-            throw new IllegalArgumentException("Unknown variable " + name);
-        }
-        return address;
+        return globals.get(name);
     }
 
     @Override
     public Operand visitAssignment(Splc.AssignmentContext ctx) {
-        // 访问赋值左侧，取得变量、数组元素或字段的地址。
-        Address destination = (Address) visit(ctx.expression(0));
+        // 先解析左值，再计算右侧，保留数组下标等表达式的副作用。
+        Operand destination = visit(ctx.expression(0));
         // 求右侧表达式的值，遇到地址时由 value() 加载。
         Value assigned = value(ctx.expression(1));
         // 将结果写入目标地址，并返回写入的值。
-        store(assigned, destination);
+        assign(destination, assigned);
         return assigned;
     }
 
@@ -540,6 +619,14 @@ public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
     @Override
     public Operand visitUnary(Splc.UnaryContext ctx) {
         Value operand = value(ctx.expression());
+        if (operand.isIntegerConstant()) {
+            int n = Integer.parseInt(operand.ir());
+            return switch (ctx.op.getType()) {
+                case Splc.MINUS -> integer(-n);
+                case Splc.NOT -> integer(n == 0 ? 1 : 0);
+                default -> operand;
+            };
+        }
         // 正号沿用原值，负号用 sub 从零减去操作数，逻辑非用 icmp eq 判零后转为 i32。
         return switch (ctx.op.getType()) {
             case Splc.PLUS -> operand;
@@ -556,36 +643,69 @@ public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
         Value right = value(ctx.expression(1));
         // 从语法节点的 op token 取得运算符类型。
         int operator = ctx.op.getType();
-        // 幂运算生成对运行时 __spl_pow 的调用。
-        if (operator == Splc.POW) {
-            return new Value(INT, result("call i32 @__spl_pow(" + left.typed() + ", " + right.typed() + ")"));
+        String predicate = comparison(operator);
+        if (predicate != null) return booleanToInt(compare(predicate, left, right));
+        // 两个操作数均已按顺序求值。简化结果不会跳过调用或赋值。
+        if (left.isIntegerConstant() && right.isIntegerConstant()) {
+            int a = Integer.parseInt(left.ir());
+            int b = Integer.parseInt(right.ir());
+            switch (operator) {
+                case Splc.PLUS: return integer(a + b);
+                case Splc.MINUS: return integer(a - b);
+                case Splc.MUL: return integer(a * b);
+                case Splc.DIV, Splc.MOD:
+                    if (b != 0 && !(a == Integer.MIN_VALUE && b == -1))
+                        return integer(operator == Splc.DIV ? a / b : a % b);
+            }
         }
-        // 将其余运算符映射到 LLVM 算术指令或 icmp 比较指令。
+        if (right.ir().equals("0") && (operator == Splc.PLUS || operator == Splc.MINUS)) return left;
+        if (right.ir().equals("1") && (operator == Splc.MUL || operator == Splc.DIV)) return left;
+        if (operator == Splc.POW) {
+            // 与 runtime 的整数幂约定一致，包括 0^0 == 1。
+            return switch (right.ir()) {
+                case "0" -> integer(1);
+                case "1" -> left;
+                case "2" -> new Value(INT, result("mul " + left.typed() + ", " + left.ir()));
+                default -> new Value(INT, result("call i32 @__spl_pow(" + left.typed() + ", " + right.typed() + ")"));
+            };
+        }
         String opcode = switch (operator) {
             case Splc.PLUS -> "add";
             case Splc.MINUS -> "sub";
             case Splc.MUL -> "mul";
             case Splc.DIV -> "sdiv";
             case Splc.MOD -> "srem";
-            case Splc.LT -> "icmp slt";
-            case Splc.LE -> "icmp sle";
-            case Splc.GT -> "icmp sgt";
-            case Splc.GE -> "icmp sge";
-            case Splc.EQ -> "icmp eq";
-            case Splc.NEQ -> "icmp ne";
             default -> throw new IllegalArgumentException("Unknown binary operator " + ctx.op.getText());
         };
         // 生成指令。左右操作数共用一种类型，类型只在左操作数前写一次。
-        String computed = result(opcode + " " + left.typed() + ", " + right.ir());
-        // 比较结果先从 i1 转为 i32，算术结果直接包装为 i32 的 Value。
-        return opcode.startsWith("icmp ") ? booleanToInt(computed) : new Value(INT, computed);
+        return new Value(INT, result(opcode + " " + left.typed() + ", " + right.ir()));
+    }
+
+    private static Value integer(int n) {
+        return new Value(INT, Integer.toString(n));
+    }
+
+    private static String comparison(int operator) {
+        return switch (operator) {
+            case Splc.LT -> "slt";
+            case Splc.LE -> "sle";
+            case Splc.GT -> "sgt";
+            case Splc.GE -> "sge";
+            case Splc.EQ -> "eq";
+            case Splc.NEQ -> "ne";
+            default -> null;
+        };
+    }
+
+    private String compare(String predicate, Value left, Value right) {
+        return result("icmp " + predicate + " " + left.typed() + ", " + right.ir());
     }
 
     @Override
     public Operand visitLogical(Splc.LogicalContext ctx) {
         // 求左侧的 i1 值，并记录左侧求值结束时所在的块。
         String left = truthValue(ctx.expression(0));
-        String leftBlock = currentBlock;
+        Edge leftEnd = edge();
         // 为右侧求值入口和结果汇合块分配标签。
         String rightBlock = label("logic.rhs");
         String merge = label("logic.end");
@@ -597,20 +717,27 @@ public class IRGenerator extends SplcBaseVisitor<IRGenerator.Operand> {
         startBlock(rightBlock);
         String right = truthValue(ctx.expression(1));
         // 嵌套短路可能在另一块算完。记录实际跳往汇合块的前驱 rightEnd。
-        String rightEnd = currentBlock;
+        Edge rightEnd = edge();
         terminate("br label %" + merge);
 
         // 在汇合块生成 phi。短路边取常量（&& 为 false，|| 为 true），右侧前驱边取计算结果。
         startBlock(merge);
-        String flag = result("phi i1 [ " + !and + ", %" + leftBlock + " ], [ "
-            + right + ", %" + rightEnd + " ]");
+        mergeLocals(leftEnd, rightEnd);
+        String flag = result("phi i1 [ " + !and + ", %" + leftEnd.block() + " ], [ "
+            + right + ", %" + rightEnd.block() + " ]");
         // 将 phi 的布尔结果转换为 SPL 的 i32。
         return booleanToInt(flag);
     }
 
-    // 用 icmp ne 判断表达式的 i32 值是否非零，返回 i1 结果名。
+    // 条件位置直接使用比较产生的 i1；普通整数则与零比较。
     private String truthValue(Splc.ExpressionContext expression) {
-        return result("icmp ne " + value(expression).typed() + ", 0");
+        while (expression instanceof Splc.ParenthesizedContext p) expression = p.expression();
+        if (expression instanceof Splc.BinaryContext binary) {
+            String predicate = comparison(binary.op.getType());
+            if (predicate != null)
+                return compare(predicate, value(binary.expression(0)), value(binary.expression(1)));
+        }
+        return compare("ne", value(expression), integer(0));
     }
 
     // 用 zext 将 i1 扩展为 i32，返回表示 0 或 1 的 Value。

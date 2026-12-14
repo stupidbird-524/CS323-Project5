@@ -1,0 +1,35 @@
+int probe(int n) {
+    int i = 0;
+    int sum = 0;
+    while ((i = i + 1) <= n) {
+        int j = 0;
+        while (j < i) {
+            j = j + 1;
+            if (j % 2 == 0 && (sum = sum + 3)) {
+                int i = 10;
+                sum = sum + i;
+            } else {
+                sum = sum - 1;
+            }
+        }
+    }
+    write(i);
+    return sum;
+}
+
+int early(int n) {
+    while ((n = n - 1) > 0) { return n; }
+    return n;
+}
+
+int main0() {
+    write(probe(0));
+    write(probe(3));
+    write(early(0));
+    write(early(3));
+    int x = 7;
+    1 || (x = 99);
+    write((x = x + 1) ^ 0);
+    write(x);
+    return 0;
+}
