@@ -8,7 +8,7 @@ import java.util.Objects;
  * SPL 与 SSA IR 的类型系统。
  * 注意所有整数算术均为 32 位补码回绕语义；每个 SPL 类型的精确字节大小等于其标量 i32 个数 * 4。
  */
-public sealed interface Type permits Type.VoidType, Type.IntType, Type.PtrType, Type.ArrayType, Type.StructType {
+public sealed interface Type permits Type.VoidType, Type.IntType, Type.VectorType, Type.PtrType, Type.ArrayType, Type.StructType {
 
     String llvm();
 
@@ -66,6 +66,26 @@ public sealed interface Type permits Type.VoidType, Type.IntType, Type.PtrType, 
         @Override
         public long scalarIntCount() {
             return this == I32 ? 1 : 0;
+        }
+    }
+
+    /** 仅用于循环向量化，掩码不参与 SPL 内存布局。 */
+    enum VectorType implements Type {
+        I32X4, I1X4;
+
+        @Override
+        public String llvm() {
+            return this == I32X4 ? "<4 x i32>" : "<4 x i1>";
+        }
+
+        @Override
+        public long byteSize() {
+            return this == I32X4 ? 16 : 1;
+        }
+
+        @Override
+        public long scalarIntCount() {
+            return this == I32X4 ? 4 : 0;
         }
     }
 

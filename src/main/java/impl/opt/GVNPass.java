@@ -4,6 +4,9 @@ import impl.analysis.AliasAnalysis;
 import impl.analysis.AliasAnalysis.SideEffectInfo;
 import impl.analysis.DominatorTree;
 import impl.ir.BasicBlock;
+import impl.ir.Constant.ConstInt;
+import impl.ir.Constant.UndefValue;
+import impl.ir.Constant.ZeroInit;
 import impl.ir.Function;
 import impl.ir.Instruction;
 import impl.ir.Instruction.BinaryInst;
@@ -153,6 +156,16 @@ public final class GVNPass implements IRPass {
     }
 
     private static int compareOrder(Value a, Value b) {
+        boolean aLit = a instanceof ConstInt || a instanceof ZeroInit || a instanceof UndefValue;
+        boolean bLit = b instanceof ConstInt || b instanceof ZeroInit || b instanceof UndefValue;
+        if (aLit != bLit) {
+            // 始终把字面量常量放右侧，避免新 ConstInt 实例的 identityHashCode 破坏确定性 CSE
+            return aLit ? 1 : -1;
+        }
+        if (a instanceof ConstInt ca && b instanceof ConstInt cb) {
+            int typeCmp = Integer.compare(ca.getIntType().ordinal(), cb.getIntType().ordinal());
+            return typeCmp != 0 ? typeCmp : Long.compare(ca.getValue(), cb.getValue());
+        }
         int h1 = System.identityHashCode(a);
         int h2 = System.identityHashCode(b);
         return Integer.compare(h1, h2);

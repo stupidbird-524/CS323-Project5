@@ -13,6 +13,7 @@ import impl.ir.Instruction.GetElementPtrInst;
 import impl.ir.Instruction.ICmpInst;
 import impl.ir.Instruction.ICmpInst.Pred;
 import impl.ir.Instruction.InsertValueInst;
+import impl.ir.Instruction.PhiInst;
 import impl.ir.Instruction.SelectInst;
 import impl.ir.Module;
 import impl.ir.Type.IntType;
@@ -120,7 +121,7 @@ public final class InstCombinePass implements IRPass {
             return simplifyCast(cast);
         }
         if (inst instanceof SelectInst sel) {
-            return simplifySelect(sel);
+            return simplifySelect(sel, bb);
         }
         if (inst instanceof GetElementPtrInst gep) {
             return simplifyGEP(gep, bb);
@@ -297,6 +298,7 @@ public final class InstCombinePass implements IRPass {
     }
 
     private Value simplifyICmp(ICmpInst icmp, BasicBlock bb) {
+        if (icmp.getType() != IntType.I1) return null;
         Value lhs = icmp.getLhs();
         Value rhs = icmp.getRhs();
         Pred pred = icmp.getPred();
@@ -359,12 +361,38 @@ public final class InstCombinePass implements IRPass {
         return null;
     }
 
-    private Value simplifySelect(SelectInst sel) {
+    private Value simplifySelect(SelectInst sel, BasicBlock bb) {
         if (sel.getCond() instanceof ConstInt c) {
             return c.isZero() ? sel.getFalseVal() : sel.getTrueVal();
         }
         if (sel.getTrueVal().equals(sel.getFalseVal())) {
             return sel.getTrueVal();
+        }
+        // 提取两臂公共的循环累加器：select(c, s+x, s) -> s+select(c, x, 0)。
+        // 保持 i32 回绕语义，后续可并行归约不依赖 s 的项。
+        if (sel.getType() == IntType.I32) {
+            for (boolean onTrue : new boolean[] {true, false}) {
+                Value arm = onTrue ? sel.getTrueVal() : sel.getFalseVal();
+                Value other = onTrue ? sel.getFalseVal() : sel.getTrueVal();
+                if (!(arm instanceof BinaryInst add) || add.getOp() != Op.ADD) continue;
+                Value acc = add.getLhs() instanceof PhiInst ? add.getLhs() : add.getRhs();
+                if (!(acc instanceof PhiInst phi) || !phi.getOperands().contains(sel)) continue;
+                Value x = add.getLhs() == acc ? add.getRhs() : add.getLhs();
+                Value y;
+                if (other == acc) {
+                    y = ConstInt.i32(0);
+                } else if (other instanceof BinaryInst alt && alt.getOp() == Op.ADD
+                        && (alt.getLhs() == acc || alt.getRhs() == acc)) {
+                    y = alt.getLhs() == acc ? alt.getRhs() : alt.getLhs();
+                } else {
+                    continue;
+                }
+                SelectInst term = new SelectInst(sel.getCond(), onTrue ? x : y, onTrue ? y : x);
+                BinaryInst sum = new BinaryInst(Op.ADD, IntType.I32, acc, term);
+                bb.insertBefore(sel, term);
+                bb.insertBefore(sel, sum);
+                return sum;
+            }
         }
         if (sel.getType() == IntType.I1
                 && sel.getTrueVal() instanceof ConstInt t && t.isOne()

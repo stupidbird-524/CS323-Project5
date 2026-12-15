@@ -29,14 +29,14 @@ import java.util.Map;
 import java.util.Set;
 
 /**
- * 自适应循环展开 Pass（Full Unroll & 2x/4x/8x Runtime Partial Unroll + 平衡树归约重组）。
+ * 自适应循环展开 Pass（完全展开、标量/向量主循环、平衡树归约重组）。
  *
  * 1. 优化动机：在 clang -O0 下，RegAllocFast 每次循环回边都会将跨块活跃的 Phi 溢回栈槽再重载。
  *    循环展开直接成倍消除循环控制与回边栈溢出；结合平衡树归约重组还能缩短累加链关键路径、释放 CPU ILP。
  * 2. 核心算法：识别已旋转的单块规范计数循环（严格验证退出比较所用 ivNext 就是归纳 Phi 的回边值）：
  *    - 常量起止边界且迭代次数 <= 16、总展开规模 <= 200 时完全展开；
  *    - 运行时根据展开后指令数、活跃循环变量、访存次数、是否含除法及依赖链情况在 {1, 2, 4, 8}
- *      中选择最优展开因子 F，在 i64 中安全计算迭代总数，构造 F 倍主循环与标量收尾循环。
+ *      中选择标量展开因子；若可向量化则一次处理 8/16 项，二者共用 i64 行程计算和标量尾部。
  * 3. 正确性边界：严格检查 ivPhi.getIncomingValueForBlock(loopBB) == ivNext；
  *    用 i64 计算 diff = effBound - init 防止 32 位溢出；不强行拆分有交叉依赖的归约链。
  * 4. 示例：极简求和循环选 8x（仅 1 次回边），中等循环选 4x，含动态除法循环降至 2x/4x。
@@ -46,6 +46,15 @@ public final class LoopUnrollPass implements IRPass {
     private static final int MAX_FULL_INSTS = 200;
     private static final int MAX_PARTIAL_BODY_INSTS = 28;
     private static final int MAX_UNROLLED_MAIN_INSTS = 72;
+    private final boolean vectorize;
+
+    public LoopUnrollPass() {
+        this(true);
+    }
+
+    LoopUnrollPass(boolean vectorize) {
+        this.vectorize = vectorize;
+    }
 
     @Override
     public String name() {
@@ -67,16 +76,53 @@ public final class LoopUnrollPass implements IRPass {
         boolean changed = false;
         LoopInfo loopInfo = new LoopInfo(fn);
         for (Loop loop : loopInfo.getLoopsInnermostFirst()) {
-            if (!loop.isInnermost()) continue;
-            if (tryUnrollSingleBlockLoop(fn, loop)) {
-                changed = true;
+            if (!loop.isInnermost() || loop.getBody().size() != 1) continue;
+            changed |= reassociateSums(fn, loop.getHeader());
+            changed |= tryUnrollSingleBlockLoop(fn, loop);
+        }
+        return changed;
+    }
+
+    /** 将 ((s+x)-y)+z 规范化为 s+((x-y)+z)，仅重排没有其他使用者的 i32 加减链。 */
+    private static boolean reassociateSums(Function fn, BasicBlock bb) {
+        if (bb.getInstructions().size() > MAX_PARTIAL_BODY_INSTS + 10) return false;
+        boolean changed = false;
+        Map<Value, Set<Instruction>> uses = fn.buildUseMap();
+        for (PhiInst phi : bb.getPhis()) {
+            if (phi.getType() != IntType.I32 || !(phi.getIncomingValueForBlock(bb) instanceof BinaryInst last)
+                    || last.getParent() != bb || last.getOperands().contains(phi)) continue;
+            List<BinaryInst> chain = new ArrayList<>();
+            List<Value> terms = new ArrayList<>();
+            Value cur = phi;
+            while (cur != last) {
+                Set<Instruction> users = uses.getOrDefault(cur, Set.of());
+                if (users.size() != 1 || !(users.iterator().next() instanceof BinaryInst next)
+                        || next.getParent() != bb || (next.getOp() != Op.ADD && next.getOp() != Op.SUB)) break;
+                if (next.getOp() == Op.SUB && next.getLhs() != cur) break;
+                Value term = next.getLhs() == cur ? next.getRhs() : next.getLhs();
+                if (term == cur) break;
+                terms.add(term);
+                chain.add(next);
+                cur = next;
             }
+            if (cur != last || chain.size() < 2) continue;
+            Value total = terms.get(0);
+            for (int k = 1; k < chain.size(); k++) {
+                Op op = chain.get(k).getOp() == chain.get(0).getOp() ? Op.ADD : Op.SUB;
+                BinaryInst next = new BinaryInst(op, IntType.I32, total, terms.get(k));
+                bb.insertBefore(last, next);
+                total = next;
+            }
+            BinaryInst sum = new BinaryInst(chain.get(0).getOp(), IntType.I32, phi, total);
+            bb.insertBefore(last, sum);
+            fn.replaceAllUsesWith(last, sum);
+            for (BinaryInst inst : chain) inst.removeFromParent();
+            changed = true;
         }
         return changed;
     }
 
     private boolean tryUnrollSingleBlockLoop(Function fn, Loop loop) {
-        if (loop.getBody().size() != 1) return false;
         BasicBlock loopBB = loop.getHeader();
         if (!(loopBB.getTerminator() instanceof CondBrInst cbr)) return false;
         if (cbr.getTrueTarget() != loopBB || cbr.getFalseTarget() == loopBB) return false;
@@ -154,12 +200,11 @@ public final class LoopUnrollPass implements IRPass {
             }
         }
 
-        // 2. 运行时自适应部分展开（step == 1 且无溢出保障的 SLT / 常上界 SLE）
-        if (step != 1) return false;
+        // 主循环不复制原比较；若其结果还参与其他计算，则保留原循环。
+        if (step != 1 || useMap.get(exitCmp).size() != 1) return false;
         boolean isSle = (pred == Pred.SLE);
-        if (pred != Pred.SLT && !(isSle && bound instanceof ConstInt bc && bc.getI32() < Integer.MAX_VALUE)) {
-            return false;
-        }
+        if (pred != Pred.SLT && !isSle) return false;
+        if (isSle && bound instanceof ConstInt c && c.getI32() == Integer.MAX_VALUE) return false;
         for (PhiInst ep : exitBB.getPhis()) {
             Value v = ep.getIncomingValueForBlock(loopBB);
             if (v instanceof PhiInst vp && loopPhiSet.contains(vp)) {
@@ -168,11 +213,14 @@ public final class LoopUnrollPass implements IRPass {
         }
 
         Map<PhiInst, ReductionPhi> reductions = findIndependentReductions(loopBB, exitBB, loopPhis, ivPhi, useMap);
-        int factor = chooseUnrollFactor(loopPhis, bodyInsts, ivPhi, ivNext, exitCmp, reductions);
+        LoopVectorizer plan = vectorize ? LoopVectorizer.analyze(loopBB, bodyInsts, ivPhi, ivNext, exitCmp,
+                reductions, useMap) : null;
+        int factor = plan == null ? chooseUnrollFactor(loopPhis, bodyInsts, ivPhi, ivNext, exitCmp, reductions)
+                : plan.factor();
         if (factor <= 1) return false;
 
         performPartialUnroll(fn, loopBB, preheader, exitBB, exitCmp, pred, loopPhis, bodyInsts,
-                ivPhi, ivNext, init, bound, isSle, factor, reductions, useMap);
+                ivPhi, ivNext, init, bound, isSle, factor, reductions, useMap, plan);
         return true;
     }
 
@@ -269,7 +317,7 @@ public final class LoopUnrollPass implements IRPass {
         loopBB.setParent(null);
     }
 
-    private record ReductionPhi(PhiInst phi, BinaryInst updateBin, Value termExpr, Op op) {}
+    record ReductionPhi(PhiInst phi, BinaryInst updateBin, Value termExpr, Op op, BinaryInst scale) {}
 
     private static Map<PhiInst, ReductionPhi> findIndependentReductions(
             BasicBlock loopBB, BasicBlock exitBB, List<PhiInst> loopPhis,
@@ -278,34 +326,28 @@ public final class LoopUnrollPass implements IRPass {
         for (PhiInst phi : loopPhis) {
             if (phi == ivPhi || phi.getType() != IntType.I32) continue;
             Value back = phi.getIncomingValueForBlock(loopBB);
-            if (back instanceof BinaryInst bin && bin.getParent() == loopBB
-                    && (bin.getOp() == Op.ADD || bin.getOp() == Op.MUL)) {
-                Value term = null;
-                if (bin.getLhs() == phi) term = bin.getRhs();
-                else if (bin.getRhs() == phi) term = bin.getLhs();
-                if (term != null && term != phi) {
-                    Set<Instruction> users = useMap.getOrDefault(phi, Set.of());
-                    boolean binUsersSafe = true;
-                    for (Instruction bu : useMap.getOrDefault(bin, Set.of())) {
-                        if (bu != phi && !(bu instanceof PhiInst && bu.getParent() == exitBB)) {
-                            binUsersSafe = false;
-                            break;
-                        }
-                    }
-                    if (users.size() == 1 && users.contains(bin) && binUsersSafe) {
-                        boolean exitUsesRawPhi = false;
-                        for (PhiInst ep : exitBB.getPhis()) {
-                            if (ep.getIncomingValueForBlock(loopBB) == phi) {
-                                exitUsesRawPhi = true;
-                                break;
-                            }
-                        }
-                        if (!exitUsesRawPhi) {
-                            reductions.put(phi, new ReductionPhi(phi, bin, term, bin.getOp()));
-                        }
-                    }
-                }
+            if (!(back instanceof BinaryInst bin) || bin.getParent() != loopBB) continue;
+            if (bin.getOp() != Op.ADD && bin.getOp() != Op.SUB && bin.getOp() != Op.MUL) continue;
+            if (useMap.get(bin).stream().anyMatch(u -> u != phi
+                    && !(u instanceof PhiInst && u.getParent() == exitBB))) continue;
+            Set<Instruction> users = useMap.getOrDefault(phi, Set.of());
+            if (users.size() != 1) continue;
+            Instruction user = users.iterator().next();
+            BinaryInst scale = null;
+            if (user != bin) {
+                // s' = c*s +/- term，乘积和中间 s 均不能有其他使用者。
+                if (bin.getOp() == Op.MUL || !(user instanceof BinaryInst mul) || mul.getParent() != loopBB
+                        || mul.getOp() != Op.MUL || mul.getLhs() != phi || !(mul.getRhs() instanceof ConstInt)
+                        || useMap.get(mul).size() != 1 || !useMap.get(mul).contains(bin)) continue;
+                scale = mul;
             }
+            Value acc = scale == null ? phi : scale;
+            Value term;
+            if (bin.getLhs() == acc) term = bin.getRhs();
+            else if (bin.getOp().isCommutative() && bin.getRhs() == acc) term = bin.getLhs();
+            else continue;
+            if (term == acc) continue;
+            reductions.put(phi, new ReductionPhi(phi, bin, term, bin.getOp(), scale));
         }
         return reductions;
     }
@@ -314,7 +356,8 @@ public final class LoopUnrollPass implements IRPass {
                                       ICmpInst origExitCmp, Pred normPred, List<PhiInst> loopPhis,
                                       List<Instruction> bodyInsts, PhiInst ivPhi, BinaryInst ivNext,
                                       Value init, Value bound, boolean isSle, int factor,
-                                      Map<PhiInst, ReductionPhi> reductions, Map<Value, Set<Instruction>> useMap) {
+                                      Map<PhiInst, ReductionPhi> reductions, Map<Value, Set<Instruction>> useMap,
+                                      LoopVectorizer plan) {
         BasicBlock unrollPre = new BasicBlock("unroll.pre");
         BasicBlock mainLoop = new BasicBlock("unroll.main");
         BasicBlock dispatchBB = new BasicBlock("unroll.disp");
@@ -346,9 +389,54 @@ public final class LoopUnrollPass implements IRPass {
         unrollPre.addInst(mainEnd64);
         unrollPre.addInst(mainEnd);
         unrollPre.addInst(hasMain);
-        unrollPre.addInst(new CondBrInst(hasMain, mainLoop, loopBB));
+        Value enter = hasMain;
+        if (isSle && !(bound instanceof ConstInt)) {
+            // i <= INT_MAX 的回边可能回绕，保留原循环的终止行为。
+            ICmpInst safe = new ICmpInst(Pred.NE, bound, ConstInt.i32(Integer.MAX_VALUE));
+            unrollPre.addInst(safe);
+            BinaryInst guarded = new BinaryInst(Op.AND, IntType.I1, hasMain, safe);
+            unrollPre.addInst(guarded);
+            enter = guarded;
+        }
+        unrollPre.addInst(new CondBrInst(enter, mainLoop, loopBB));
 
-        // 2. mainLoop：创建各循环携带 Phi
+        Map<PhiInst, Value> mainBackEdgeVal = new HashMap<>();
+        Map<Value, Value> lastIterMap = new HashMap<>();
+        if (plan != null) {
+            plan.emit(preheader, unrollPre, mainLoop, dispatchBB, mainBackEdgeVal);
+        } else {
+            emitScalarMain(loopBB, preheader, unrollPre, mainLoop, origExitCmp, loopPhis, bodyInsts,
+                    ivPhi, ivNext, factor, reductions, useMap, mainBackEdgeVal, lastIterMap);
+        }
+        Value mainIvNext = mainBackEdgeVal.get(ivPhi);
+        ICmpInst mainCont = new ICmpInst(Pred.SLT, mainIvNext, mainEnd);
+        mainLoop.addInst(mainCont);
+        mainLoop.addInst(new CondBrInst(mainCont, mainLoop, dispatchBB));
+
+        // 两种主循环均在 dispatchBB 产生标量结果，直接退出或交给原循环处理尾部。
+        ICmpInst needEpilogue = new ICmpInst(normPred, mainIvNext, bound);
+        dispatchBB.addInst(needEpilogue);
+        dispatchBB.addInst(new CondBrInst(needEpilogue, loopBB, exitBB));
+        for (PhiInst origPhi : loopPhis) {
+            Value initVal = origPhi.getIncomingValueForBlock(preheader);
+            origPhi.removeIncoming(preheader);
+            origPhi.addIncoming(unrollPre, initVal);
+            origPhi.addIncoming(dispatchBB, mainBackEdgeVal.get(origPhi));
+        }
+        for (PhiInst exitPhi : exitBB.getPhis()) {
+            Value fromLoop = exitPhi.getIncomingValueForBlock(loopBB);
+            if (fromLoop != null) {
+                Value afterMainVal = resolveAfterMain(fromLoop, ivNext, mainIvNext, mainBackEdgeVal, reductions, lastIterMap);
+                exitPhi.addIncoming(dispatchBB, afterMainVal);
+            }
+        }
+    }
+
+    private void emitScalarMain(BasicBlock loopBB, BasicBlock preheader, BasicBlock unrollPre,
+                                BasicBlock mainLoop, ICmpInst origExitCmp, List<PhiInst> loopPhis,
+                                List<Instruction> bodyInsts, PhiInst ivPhi, BinaryInst ivNext, int factor,
+                                Map<PhiInst, ReductionPhi> reductions, Map<Value, Set<Instruction>> useMap,
+                                Map<PhiInst, Value> mainBackEdgeVal, Map<Value, Value> lastIterMap) {
         Map<PhiInst, PhiInst> mainPhis = new HashMap<>();
         for (PhiInst origPhi : loopPhis) {
             PhiInst mp = new PhiInst(origPhi.getType());
@@ -363,6 +451,7 @@ public final class LoopUnrollPass implements IRPass {
         skipInBody.add(origExitCmp);
         for (ReductionPhi rp : reductions.values()) {
             skipInBody.add(rp.updateBin());
+            if (rp.scale() != null) skipInBody.add(rp.scale());
         }
 
         Map<ReductionPhi, List<Value>> reductionTerms = new HashMap<>();
@@ -386,7 +475,6 @@ public final class LoopUnrollPass implements IRPass {
             currentPhiVals.put(origPhi, mainPhis.get(origPhi));
         }
 
-        Map<Value, Value> lastIterMap = new HashMap<>();
         for (int k = 0; k < factor; k++) {
             Value curIv = ivSteps[k];
             if (curIv == null) {
@@ -437,16 +525,31 @@ public final class LoopUnrollPass implements IRPass {
                 currentPhiVals.put(e.getKey(), e.getValue());
             }
             if (k == factor - 1) {
-                lastIterMap = iterMap;
+                lastIterMap.putAll(iterMap);
             }
         }
 
         // 在 F 倍循环末尾按平衡二叉树合并归约项并更新主归纳变量 +F
-        Map<PhiInst, Value> mainBackEdgeVal = new HashMap<>();
         for (ReductionPhi rp : reductions.values()) {
             List<Value> terms = reductionTerms.get(rp);
-            Value combined = buildBalancedReduction(mainLoop, rp.op(), terms, 0, terms.size());
-            BinaryInst accNext = new BinaryInst(rp.op(), IntType.I32, mainPhis.get(rp.phi()), combined);
+            Value acc = mainPhis.get(rp.phi());
+            if (rp.scale() != null) {
+                // 展开 F 次后 s' = c^F*s +/- sum(c^(F-1-j)*term[j])，所有乘法按 i32 回绕。
+                int c = ((ConstInt) rp.scale().getRhs()).getI32();
+                int weight = c;
+                for (int j = factor - 2; j >= 0; j--) {
+                    BinaryInst weighted = new BinaryInst(Op.MUL, IntType.I32, terms.get(j), ConstInt.i32(weight));
+                    mainLoop.addInst(weighted);
+                    terms.set(j, weighted);
+                    weight *= c;
+                }
+                BinaryInst scaled = new BinaryInst(Op.MUL, IntType.I32, acc, ConstInt.i32(weight));
+                mainLoop.addInst(scaled);
+                acc = scaled;
+            }
+            Op combine = rp.op() == Op.SUB ? Op.ADD : rp.op();
+            Value combined = buildBalancedReduction(mainLoop, combine, terms, 0, terms.size());
+            BinaryInst accNext = new BinaryInst(rp.op(), IntType.I32, acc, combined);
             mainLoop.addInst(accNext);
             mainBackEdgeVal.put(rp.phi(), accNext);
         }
@@ -466,31 +569,6 @@ public final class LoopUnrollPass implements IRPass {
             mainPhis.get(origPhi).addIncoming(mainLoop, mainBackEdgeVal.get(origPhi));
         }
 
-        ICmpInst mainCont = new ICmpInst(Pred.SLT, mainIvNext, mainEnd);
-        mainLoop.addInst(mainCont);
-        mainLoop.addInst(new CondBrInst(mainCont, mainLoop, dispatchBB));
-
-        // 3. dispatchBB：判断是否需要进入标量收尾循环 loopBB
-        ICmpInst needEpilogue = new ICmpInst(normPred, mainIvNext, bound);
-        dispatchBB.addInst(needEpilogue);
-        dispatchBB.addInst(new CondBrInst(needEpilogue, loopBB, exitBB));
-
-        // 4. 更新标量收尾 loopBB 的 Phi
-        for (PhiInst origPhi : loopPhis) {
-            Value initVal = origPhi.getIncomingValueForBlock(preheader);
-            origPhi.removeIncoming(preheader);
-            origPhi.addIncoming(unrollPre, initVal);
-            origPhi.addIncoming(dispatchBB, mainBackEdgeVal.get(origPhi));
-        }
-
-        // 5. 更新 exitBB 的 Phi
-        for (PhiInst exitPhi : exitBB.getPhis()) {
-            Value fromLoop = exitPhi.getIncomingValueForBlock(loopBB);
-            if (fromLoop != null) {
-                Value afterMainVal = resolveAfterMain(fromLoop, ivNext, mainIvNext, mainBackEdgeVal, reductions, lastIterMap);
-                exitPhi.addIncoming(dispatchBB, afterMainVal);
-            }
-        }
     }
 
     private static Value buildBalancedReduction(BasicBlock bb, Op op, List<Value> terms, int lo, int hi) {

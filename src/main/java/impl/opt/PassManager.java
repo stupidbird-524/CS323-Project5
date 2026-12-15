@@ -77,6 +77,7 @@ public final class PassManager {
             pm.addPass(new MemoryOptPass());
             pm.addPass(new SROAPass());
             pm.addPass(new Mem2RegPass());
+            if (r == 0) pm.addPass(new LoopInterchangePass());
             pm.addPass(new LICMPass());
             pm.addPass(new Mem2RegPass());
             pm.addPass(new LoopUnswitchPass());
@@ -93,7 +94,8 @@ public final class PassManager {
         pm.addPass(new DivRemCombinePass());
         pm.addPass(new LICMPass.LoopRotatePass());
         pm.addPass(new CFGSimplifyPass());
-        pm.addPass(new LoopUnrollPass());
+        pm.addPass(new LICMPass.GuardedMemoryPass());
+        pm.addPass(new LoopUnrollPass(!pm.disabledPasses.contains("LoopVectorize")));
         pm.addPass(new CFGSimplifyPass());
         pm.addPass(new GEPOffsetReusePass());
         pm.addPass(new SCCPPass());

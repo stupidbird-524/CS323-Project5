@@ -15,6 +15,7 @@ import impl.ir.Instruction.PhiInst;
 import impl.ir.Instruction.SelectInst;
 import impl.ir.Module;
 import impl.ir.Type.IntType;
+import impl.ir.Type.VectorType;
 import impl.ir.Value;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -239,6 +240,7 @@ public final class SCCPPass implements IRPass {
     }
 
     private Lattice evalInstruction(Instruction inst, Map<Value, Lattice> values) {
+        if (inst.getType() instanceof VectorType) return Lattice.OVERDEFINED;
         if (inst instanceof BinaryInst bin) {
             Lattice l = getLattice(bin.getLhs(), values);
             Lattice r = getLattice(bin.getRhs(), values);

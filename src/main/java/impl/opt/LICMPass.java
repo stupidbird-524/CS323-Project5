@@ -497,6 +497,86 @@ public final class LICMPass implements IRPass {
         return writebackBlocks;
     }
 
+    /**
+     * 旋转后单块循环的入口边已经过零次检查。此时可以移动必执行的动态下标读取，
+     * 以及把同址的 load ... store 提升为 Phi，而不用猜测地址在零次路径上是否合法。
+     */
+    public static final class GuardedMemoryPass implements IRPass {
+        @Override
+        public String name() {
+            return "GuardedMemory";
+        }
+
+        @Override
+        public boolean run(Module module) {
+            boolean changed = false;
+            for (Function fn : module.getFunctions()) {
+                if (fn.isDeclaration()) continue;
+                AliasAnalysis aa = new AliasAnalysis(fn);
+                for (Loop loop : new LoopInfo(fn).getLoopsInnermostFirst()) {
+                    if (loop.getBody().size() == 1) changed |= promote(fn, loop, aa);
+                }
+            }
+            return changed;
+        }
+
+        private boolean promote(Function fn, Loop loop, AliasAnalysis aa) {
+            BasicBlock bb = loop.getHeader();
+            if (loop.getExitBlocks().size() != 1) return false;
+            List<LoadInst> loads = new ArrayList<>();
+            List<StoreInst> stores = new ArrayList<>();
+            for (Instruction inst : bb.getInstructions()) {
+                if (inst instanceof CallInst || inst instanceof MemSetInst || inst instanceof MemCpyInst) return false;
+                if (inst instanceof LoadInst l) loads.add(l);
+                if (inst instanceof StoreInst s) stores.add(s);
+            }
+
+            BasicBlock pre = null;
+            BasicBlock exit = null;
+            for (LoadInst load : loads) {
+                if (load.getType() != IntType.I32 || !operandsLoopInvariant(load, loop)) continue;
+                Value ptr = load.getPtr();
+                StoreInst update = null;
+                boolean conflict = false;
+                for (StoreInst s : stores) {
+                    if (aa.alias(s.getPtr(), ptr) == AliasResult.NO_ALIAS) continue;
+                    if (update != null || s.getPtr() != ptr || s.getVal().getType() != IntType.I32) {
+                        conflict = true;
+                        break;
+                    }
+                    update = s;
+                }
+                if (conflict) continue;
+                if (update != null) {
+                    if (bb.getInstructions().indexOf(update) < bb.getInstructions().indexOf(load)) continue;
+                    if (loads.stream().anyMatch(l -> l != load && aa.alias(l.getPtr(), ptr) != AliasResult.NO_ALIAS)) {
+                        continue;
+                    }
+                }
+                if (pre == null) pre = ensurePreheader(fn, loop);
+                if (pre == null) return false;
+                bb.removeInst(load);
+                pre.addBeforeTerminator(load);
+                if (update == null) continue;
+
+                if (exit == null) exit = ensureDedicatedExitBlocks(fn, loop, loop.getExitBlocks()).get(0);
+                PhiInst acc = new PhiInst(IntType.I32);
+                bb.addFirst(acc);
+                fn.replaceAllUsesWith(load, acc);
+                acc.addIncoming(pre, load);
+                acc.addIncoming(bb, update.getVal());
+                // 展开时会为这个出口 Phi 补上主循环直接退出的值。
+                PhiInst result = new PhiInst(IntType.I32);
+                result.addIncoming(bb, update.getVal());
+                exit.addFirst(result);
+                bb.removeInst(update);
+                update.setOperand(0, result);
+                exit.addBeforeNonPhis(update);
+            }
+            return pre != null;
+        }
+    }
+
     // ==================== 循环旋转 Pass 辅助入口 ====================
 
     public static final class LoopRotatePass implements IRPass {

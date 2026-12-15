@@ -158,9 +158,15 @@ public final class MemoryOptPass implements IRPass {
         boolean changed = false;
         AliasAnalysis aa = new AliasAnalysis(fn);
 
-        // 1. 块内 Store-to-Load Forwarding & RLE
+        // 单前驱边上的已知值也支配后继，如 if (a[i] > 0) s += a[i]。
+        // 分支各自修改副本；汇合点（包括循环头）清空，不能沿回边复用上一轮的地址。
+        Map<BasicBlock, List<BasicBlock>> preds = fn.computePredecessors();
+        Map<BasicBlock, List<MemVal>> outgoing = new HashMap<>();
         for (BasicBlock bb : fn.getBlocks()) {
-            List<MemVal> known = new ArrayList<>();
+            List<BasicBlock> incoming = preds.get(bb);
+            List<MemVal> known = incoming.size() == 1
+                    ? new ArrayList<>(outgoing.getOrDefault(incoming.get(0), List.of()))
+                    : new ArrayList<>();
             for (Instruction inst : new ArrayList<>(bb.getInstructions())) {
                 if (inst instanceof LoadInst load) {
                     Value ptr = load.getPtr();
@@ -193,6 +199,9 @@ public final class MemoryOptPass implements IRPass {
                 } else if (inst instanceof CallInst call) {
                     known.removeIf(mv -> aa.callMayModify(call, mv.ptr(), sideEffects));
                 }
+            }
+            if (!known.isEmpty() && bb.getSuccessors().stream().anyMatch(s -> preds.get(s).size() == 1)) {
+                outgoing.put(bb, known);
             }
         }
 

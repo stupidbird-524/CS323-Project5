@@ -2,6 +2,7 @@ package impl.ir;
 
 import impl.ir.Type.IntType;
 import impl.ir.Type.PtrType;
+import impl.ir.Type.VectorType;
 import impl.ir.Type.VoidType;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -140,7 +141,8 @@ public abstract class Instruction extends Value {
 
         @Override
         public String emitRhs() {
-            return "load " + loadType.llvm() + ", " + operands.get(0).typed();
+            return "load " + loadType.llvm() + ", " + getPtr().typed()
+                    + (loadType == VectorType.I32X4 ? ", align 4" : "");
         }
 
         @Override
@@ -171,7 +173,8 @@ public abstract class Instruction extends Value {
 
         @Override
         public String emitRhs() {
-            return "store " + operands.get(0).typed() + ", " + operands.get(1).typed();
+            return "store " + getVal().typed() + ", " + getPtr().typed()
+                    + (getVal().getType() == VectorType.I32X4 ? ", align 4" : "");
         }
 
         @Override
@@ -355,7 +358,7 @@ public abstract class Instruction extends Value {
         private final Pred pred;
 
         public ICmpInst(Pred pred, Value lhs, Value rhs) {
-            super(IntType.I1);
+            super(lhs.getType() == VectorType.I32X4 ? VectorType.I1X4 : IntType.I1);
             this.pred = pred;
             operands.add(lhs);
             operands.add(rhs);
@@ -457,6 +460,62 @@ public abstract class Instruction extends Value {
         @Override
         public Instruction cloneWithRemap(Map<Value, Value> valMap, Map<BasicBlock, BasicBlock> blockMap) {
             return new SelectInst(remap(getCond(), valMap), remap(getTrueVal(), valMap), remap(getFalseVal(), valMap));
+        }
+    }
+
+    public static final class InsertElementInst extends Instruction {
+        public InsertElementInst(Value vector, Value element, int index) {
+            super(vector.getType());
+            operands.add(vector);
+            operands.add(element);
+            operands.add(Constant.ConstInt.i32(index));
+        }
+
+        @Override
+        public String emitRhs() {
+            return "insertelement " + getOperand(0).typed() + ", " + getOperand(1).typed() + ", " + getOperand(2).typed();
+        }
+
+        @Override
+        public Instruction cloneWithRemap(Map<Value, Value> valMap, Map<BasicBlock, BasicBlock> blockMap) {
+            return new InsertElementInst(remap(getOperand(0), valMap), remap(getOperand(1), valMap),
+                    ((Constant.ConstInt) getOperand(2)).getI32());
+        }
+    }
+
+    public static final class ShuffleInst extends Instruction {
+        public ShuffleInst(Value vector, Constant.IntVector mask) {
+            super(vector.getType());
+            operands.add(vector);
+            operands.add(mask);
+        }
+
+        @Override
+        public String emitRhs() {
+            return "shufflevector " + getOperand(0).typed() + ", " + type.llvm() + " poison, " + getOperand(1).typed();
+        }
+
+        @Override
+        public Instruction cloneWithRemap(Map<Value, Value> valMap, Map<BasicBlock, BasicBlock> blockMap) {
+            return new ShuffleInst(remap(getOperand(0), valMap), (Constant.IntVector) getOperand(1));
+        }
+    }
+
+    public static final class ExtractElementInst extends Instruction {
+        public ExtractElementInst(Value vector, int index) {
+            super(IntType.I32);
+            operands.add(vector);
+            operands.add(Constant.ConstInt.i32(index));
+        }
+
+        @Override
+        public String emitRhs() {
+            return "extractelement " + getOperand(0).typed() + ", " + getOperand(1).typed();
+        }
+
+        @Override
+        public Instruction cloneWithRemap(Map<Value, Value> valMap, Map<BasicBlock, BasicBlock> blockMap) {
+            return new ExtractElementInst(remap(getOperand(0), valMap), ((Constant.ConstInt) getOperand(1)).getI32());
         }
     }
 

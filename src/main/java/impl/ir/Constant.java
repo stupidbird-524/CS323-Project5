@@ -92,6 +92,21 @@ public abstract class Constant extends Value {
         }
     }
 
+    public static final class IntVector extends Constant {
+        public IntVector(int a, int b, int c, int d) {
+            super(Type.VectorType.I32X4, "<i32 " + a + ", i32 " + b + ", i32 " + c + ", i32 " + d + ">");
+        }
+
+        public static IntVector splat(int x) {
+            return new IntVector(x, x, x, x);
+        }
+
+        @Override
+        public String ir() {
+            return name;
+        }
+    }
+
     public static final class ZeroInit extends Constant {
         public ZeroInit(Type type) {
             super(type, "");
