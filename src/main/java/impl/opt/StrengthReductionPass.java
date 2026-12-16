@@ -17,6 +17,8 @@ import impl.ir.Type.IntType;
 import impl.ir.Value;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * 算术强度削弱与幂运算特化 Pass（Strength Reduction）。
@@ -63,11 +65,16 @@ public final class StrengthReductionPass implements IRPass {
     private boolean runOnFunction(Function fn) {
         ValueRangeAnalysis vra = new ValueRangeAnalysis(fn);
         boolean changed = false;
+        Map<Value, Set<Instruction>> uses = earlyCheapOnly ? fn.buildUseMap() : Map.of();
 
         for (BasicBlock bb : new ArrayList<>(fn.getBlocks())) {
             for (Instruction inst : new ArrayList<>(bb.getInstructions())) {
                 if (inst.getParent() == null) continue;
                 if (inst instanceof BinaryInst bin && bin.getType() == IntType.I32) {
+                    if (bin.getOp() == Op.SREM && reduceDivisibility(bin, uses.get(bin), fn)) {
+                        changed = true;
+                        continue;
+                    }
                     changed |= reduceBinary(bin, bb, fn, vra);
                 } else if (inst instanceof CallInst call && "__spl_pow".equals(call.getCallee().getName())) {
                     changed |= reducePow(call, bb, fn);
@@ -75,6 +82,51 @@ public final class StrengthReductionPass implements IRPass {
             }
         }
         return changed;
+    }
+
+    /** 当余数仅用来判断整除时，不必先求商再乘回去，负数也适用。 */
+    private static boolean reduceDivisibility(BinaryInst rem, Set<Instruction> users, Function fn) {
+        if (users == null || users.size() != 1 || !(rem.getRhs() instanceof ConstInt divisor)
+                || !(users.iterator().next() instanceof ICmpInst cmp)
+                || (cmp.getPred() != Pred.EQ && cmp.getPred() != Pred.NE)
+                || cmp.getLhs() != rem || !(cmp.getRhs() instanceof ConstInt zero && zero.isZero())) return false;
+        int d = Math.abs(divisor.getI32());
+        if (d <= 1) return false;
+        int shift = Integer.numberOfTrailingZeros(d);
+        int odd = d >>> shift;
+        BasicBlock bb = cmp.getParent();
+        ICmpInst test;
+        if (odd == 1) {
+            BinaryInst low = new BinaryInst(Op.AND, IntType.I32, rem.getLhs(), ConstInt.i32(d - 1));
+            bb.insertBefore(cmp, low);
+            test = new ICmpInst(cmp.getPred(), low, zero);
+        } else {
+            // d = odd * 2^shift。牛顿迭代求 odd 在模 2^32 下的逆，每轮正确位数翻倍。
+            int inverse = 1;
+            for (int i = 0; i < 5; i++) inverse *= 2 - odd * inverse;
+            int limit = Integer.MAX_VALUE / d;
+            BinaryInst scaled = new BinaryInst(Op.MUL, IntType.I32, rem.getLhs(), ConstInt.i32(inverse));
+            BinaryInst biased = new BinaryInst(Op.ADD, IntType.I32, scaled, ConstInt.i32(limit << shift));
+            bb.insertBefore(cmp, scaled);
+            bb.insertBefore(cmp, biased);
+            // 合法倍数 k*d 恰好映射为 (k+limit)<<shift。旋转把不为零的低位送到范围外。
+            Value value = biased;
+            if (shift != 0) {
+                BinaryInst lo = new BinaryInst(Op.LSHR, IntType.I32, biased, ConstInt.i32(shift));
+                BinaryInst hi = new BinaryInst(Op.SHL, IntType.I32, biased, ConstInt.i32(32 - shift));
+                BinaryInst rotated = new BinaryInst(Op.OR, IntType.I32, lo, hi);
+                bb.insertBefore(cmp, lo);
+                bb.insertBefore(cmp, hi);
+                bb.insertBefore(cmp, rotated);
+                value = rotated;
+            }
+            test = new ICmpInst(cmp.getPred() == Pred.EQ ? Pred.ULE : Pred.UGT, value, ConstInt.i32(2 * limit));
+        }
+        bb.insertBefore(cmp, test);
+        fn.replaceAllUsesWith(cmp, test);
+        cmp.removeFromParent();
+        rem.removeFromParent();
+        return true;
     }
 
     private boolean reduceBinary(BinaryInst bin, BasicBlock bb, Function fn, ValueRangeAnalysis vra) {
@@ -216,7 +268,8 @@ public final class StrengthReductionPass implements IRPass {
 
         Value qPos = q0;
         if (!nonNeg) {
-            BinaryInst qSign = new BinaryInst(Op.LSHR, IntType.I32, q0, ConstInt.i32(31));
+            // 校正位只取决于被除数符号，可和高位乘法并行。
+            BinaryInst qSign = new BinaryInst(Op.LSHR, IntType.I32, lhs, ConstInt.i32(31));
             BinaryInst qFixed = new BinaryInst(Op.ADD, IntType.I32, q0, qSign);
             bb.insertBefore(bin, qSign);
             bb.insertBefore(bin, qFixed);

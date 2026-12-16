@@ -398,12 +398,13 @@ public final class LoopUnrollPass implements IRPass {
             unrollPre.addInst(guarded);
             enter = guarded;
         }
+        if (plan != null) enter = plan.guardIndices(unrollPre, enter, init, mainEnd);
         unrollPre.addInst(new CondBrInst(enter, mainLoop, loopBB));
 
         Map<PhiInst, Value> mainBackEdgeVal = new HashMap<>();
         Map<Value, Value> lastIterMap = new HashMap<>();
         if (plan != null) {
-            plan.emit(preheader, unrollPre, mainLoop, dispatchBB, mainBackEdgeVal);
+            plan.emit(preheader, unrollPre, mainLoop, dispatchBB, mainBackEdgeVal, lastIterMap);
         } else {
             emitScalarMain(loopBB, preheader, unrollPre, mainLoop, origExitCmp, loopPhis, bodyInsts,
                     ivPhi, ivNext, factor, reductions, useMap, mainBackEdgeVal, lastIterMap);

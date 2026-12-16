@@ -13,6 +13,7 @@ import impl.ir.Instruction.CastInst;
 import impl.ir.Instruction.ExtractElementInst;
 import impl.ir.Instruction.GetElementPtrInst;
 import impl.ir.Instruction.ICmpInst;
+import impl.ir.Instruction.ICmpInst.Pred;
 import impl.ir.Instruction.InsertElementInst;
 import impl.ir.Instruction.LoadInst;
 import impl.ir.Instruction.PhiInst;
@@ -26,14 +27,14 @@ import impl.ir.Value;
 import impl.opt.LoopUnrollPass.ReductionPhi;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
 /**
  * 单块、步长 +1 的 i32 循环向量化。与 LoopUnroll 共用 i64 行程计算、标量尾部和出口 Phi。
- * 支持 a[i] 读写及受限的只读累加 a[i+1]（步长 +1、有符号严格小于上界、单加法归约）；
+ * 支持 a[i]、a[i +/- 循环不变量]，主循环入口检查偏移下标连续，读写之间检查跨轮依赖。
  * 先完整验证依赖再生成 IR；不满足条件时由展开器继续处理原标量循环。
  */
 final class LoopVectorizer {
@@ -41,88 +42,113 @@ final class LoopVectorizer {
     private static final int WIDTH = 4;
     private final PhiInst iv;
     private final List<Instruction> body;
-    private final List<ReductionPhi> sums;
-    private final Set<Value> shiftedIndices;
+    private final List<Reduction> reductions;
+    private final Set<BinaryInst> shiftedIndices;
     private final boolean needsIndices;
     private final Map<Value, Value> broadcasts = new HashMap<>();
 
-    private LoopVectorizer(PhiInst iv, List<Instruction> body, List<ReductionPhi> sums,
-                           Set<Value> shiftedIndices, boolean needsIndices) {
+    private LoopVectorizer(PhiInst iv, List<Instruction> body, List<Reduction> reductions,
+                           Set<BinaryInst> shiftedIndices, boolean needsIndices) {
         this.iv = iv;
         this.body = body;
-        this.sums = sums;
+        this.reductions = reductions;
         this.shiftedIndices = shiftedIndices;
         this.needsIndices = needsIndices;
     }
 
-    static LoopVectorizer analyze(BasicBlock bb, List<Instruction> insts, PhiInst iv, BinaryInst step,
-                                  ICmpInst cmp, Map<PhiInst, ReductionPhi> reductions,
-                                  Map<Value, Set<Instruction>> uses) {
-        if (bb.getPhis().size() != 1 + reductions.size() || reductions.size() > 2) return null;
-        List<ReductionPhi> sums = new ArrayList<>();
-        for (PhiInst phi : bb.getPhis()) {
-            if (phi == iv) continue;
-            ReductionPhi r = reductions.get(phi);
-            if (r == null || r.scale() != null || (r.op() != Op.ADD && r.op() != Op.SUB)) return null;
-            sums.add(r);
+    private enum Kind { SUM, DIFFERENCE, MIN, MAX }
+
+    private record Reduction(PhiInst phi, Value term, Kind kind) {
+        boolean extremum() {
+            return kind == Kind.MIN || kind == Kind.MAX;
         }
 
-        Set<Value> shiftedIndices = new HashSet<>();
-        Set<Instruction> shiftedGeps = new HashSet<>();
+        Value combine(BasicBlock bb, Value x, Value y) {
+            if (!extremum()) return bin(bb, Op.ADD, x, y);
+            Value cmp = append(bb, new ICmpInst(kind == Kind.MIN ? Pred.SLT : Pred.SGT, x, y));
+            return append(bb, new SelectInst(cmp, x, y));
+        }
+    }
+
+    private static Reduction extremum(BasicBlock bb, PhiInst phi, Map<Value, Set<Instruction>> uses) {
+        if (phi.getType() != IntType.I32 || !(phi.getIncomingValueForBlock(bb) instanceof SelectInst sel)
+                || sel.getParent() != bb || !(sel.getCond() instanceof ICmpInst test) || test.getParent() != bb
+                || uses.get(test).size() != 1 || uses.get(phi).size() != 2
+                || uses.get(sel).stream().anyMatch(u -> u != phi && u.getParent() == bb)) return null;
+        Value x = sel.getTrueVal(), y = sel.getFalseVal();
+        if (x == y || (x != phi && y != phi)) return null;
+        // 把条件统一到 select(x < y, x, y) 形式；相等时选哪一臂都一样。
+        Pred pred = test.getPred();
+        if (test.getLhs() == y && test.getRhs() == x) pred = pred.swap();
+        else if (test.getLhs() != x || test.getRhs() != y) return null;
+        Value term = x == phi ? y : x;
+        return switch (pred) {
+            case SLT, SLE -> new Reduction(phi, term, Kind.MIN);
+            case SGT, SGE -> new Reduction(phi, term, Kind.MAX);
+            default -> null;
+        };
+    }
+
+    static LoopVectorizer analyze(BasicBlock bb, List<Instruction> insts, PhiInst iv, BinaryInst step,
+                                  ICmpInst cmp, Map<PhiInst, ReductionPhi> scalarReductions,
+                                  Map<Value, Set<Instruction>> uses) {
+        if (bb.getPhis().size() > 3) return null;
+        List<Reduction> reductions = new ArrayList<>();
+        Set<Instruction> updates = new LinkedHashSet<>();
+        for (PhiInst phi : bb.getPhis()) {
+            if (phi == iv) continue;
+            ReductionPhi r = scalarReductions.get(phi);
+            if (r == null) {
+                Reduction ext = extremum(bb, phi, uses);
+                if (ext == null) return null;
+                reductions.add(ext);
+                SelectInst sel = (SelectInst) phi.getIncomingValueForBlock(bb);
+                updates.add(sel);
+                updates.add((ICmpInst) sel.getCond());
+            } else {
+                if (r.scale() != null || (r.op() != Op.ADD && r.op() != Op.SUB)) return null;
+                reductions.add(new Reduction(phi, r.termExpr(), r.op() == Op.ADD ? Kind.SUM : Kind.DIFFERENCE));
+                updates.add(r.updateBin());
+            }
+        }
+
+        Set<BinaryInst> shiftedIndices = new LinkedHashSet<>();
         for (Instruction inst : insts) {
             if (!(inst instanceof GetElementPtrInst g)) continue;
             if (!contiguousBase(g, iv)) return null;
             Value idx = g.getIndex(1);
             if (idx == iv) continue;
-            if (!isPlusOneAdd(idx, iv, bb)) return null;
-            shiftedIndices.add(idx);
-            shiftedGeps.add(g);
-        }
-
-        if (shiftedIndices.isEmpty()) {
-            if (uses.getOrDefault(step, Set.of()).stream().anyMatch(u -> u.getParent() == bb && u != iv && u != cmp)) {
-                return null;
-            }
-        } else {
-            // 偏移 a[i+1] 路径限步长 +1、严格有符号小于上界、单个 i32 加法归约，且步进值只用于已检查的 GEP 末维下标
-            if (!isPlusOneAdd(step, iv, bb) || !isSignedLessThan(cmp, step)) return null;
-            if (sums.size() != 1 || sums.get(0).op() != Op.ADD || sums.get(0).scale() != null) return null;
-            for (Instruction u : uses.getOrDefault(step, Set.of())) {
-                if (u.getParent() == bb && u != iv && u != cmp && !shiftedGeps.contains(u)) {
-                    return null;
-                }
-            }
-            for (Value idx : shiftedIndices) {
-                if (idx == step) continue;
-                for (Instruction u : uses.getOrDefault(idx, Set.of())) {
-                    if (u.getParent() != bb || !shiftedGeps.contains(u)) {
-                        return null;
-                    }
-                }
-            }
+            if (!(idx instanceof BinaryInst offset) || !unitStride(offset, iv)) return null;
+            shiftedIndices.add(offset);
         }
 
         List<Instruction> body = new ArrayList<>();
-        List<Value> reads = new ArrayList<>();
-        Value write = null;
+        List<Value> accesses = new ArrayList<>();
+        List<Value> writes = new ArrayList<>();
         boolean needsIndices = false;
         for (Instruction inst : insts) {
-            if (inst == step || inst == cmp || shiftedIndices.contains(inst)) continue;
+            if (inst == cmp) continue;
+            // 地址按组计算一次；若 i+1 还参与算术，则额外生成每个 lane 的值。
+            if ((inst == step || shiftedIndices.contains(inst)) && uses.getOrDefault(inst, Set.of()).stream()
+                    .allMatch(u -> u == iv || u == cmp || u instanceof GetElementPtrInst
+                            || (inst == step && u.getParent() != bb))) continue;
             if (!(inst instanceof GetElementPtrInst) && inst.getOperands().contains(iv)) needsIndices = true;
-            if (sums.stream().anyMatch(r -> inst == r.updateBin())) continue;
+            if (updates.contains(inst)) continue;
             // 除步进值和归约值外，不能有标量结果需要从最后一轮带到循环外。
-            if (uses.getOrDefault(inst, Set.of()).stream().anyMatch(u -> u.getParent() != bb)) return null;
+            if (inst != step && uses.getOrDefault(inst, Set.of()).stream().anyMatch(u -> u.getParent() != bb)) return null;
             if (inst instanceof GetElementPtrInst g) {
                 // 已在上方完整检查连续性与下标约束
             } else if (inst instanceof LoadInst l) {
                 if (l.getType() != IntType.I32 || !localAddress(l.getPtr(), bb)) return null;
-                reads.add(l.getPtr());
+                accesses.add(l.getPtr());
             } else if (inst instanceof StoreInst s) {
-                if (!shiftedIndices.isEmpty()) return null;
-                if (write != null || s.getVal().getType() != IntType.I32 || !localAddress(s.getPtr(), bb)) return null;
-                write = s.getPtr();
+                if (s.getVal().getType() != IntType.I32 || !localAddress(s.getPtr(), bb)) return null;
+                writes.add(s.getPtr());
             } else if (inst instanceof BinaryInst b) {
-                if (b.getType() != IntType.I32 || b.getOp().mayTrap()) return null;
+                if (b.getType() != IntType.I32) return null;
+                // 常数除模可逐 lane 执行。0 和 -1 分别有除零、INT_MIN / -1 风险。
+                if (b.getOp().mayTrap() && (!(b.getRhs() instanceof ConstInt d)
+                        || d.isZero() || d.getI32() == -1)) return null;
                 if ((b.getOp() == Op.SHL || b.getOp() == Op.ASHR || b.getOp() == Op.LSHR)
                         && !(b.getRhs() instanceof ConstInt)) return null;
             } else if (inst instanceof ICmpInst c) {
@@ -137,17 +163,19 @@ final class LoopVectorizer {
             }
             body.add(inst);
         }
-        if (write == null && sums.isEmpty()) return null;
-        if (write != null && !reads.isEmpty()) {
+        if (writes.isEmpty() && reductions.isEmpty()) return null;
+        if (!writes.isEmpty()) {
             AliasAnalysis aa = new AliasAnalysis(bb.getParent());
-            for (Value read : reads) {
-                // 同一条 GEP 表示同一轮的原地读写。其余要求底层对象互斥，
-                // 仅证明单轮两个地址不同不足以排除跨轮依赖。
-                if (read != write && aa.alias(AliasAnalysis.underlyingObject(read),
-                        AliasAnalysis.underlyingObject(write)) != AliasResult.NO_ALIAS) return null;
+            // 同一条 GEP 是原地更新。不同 GEP 必须证明跨轮互斥，包括两次写之间。
+            for (Value write : writes) {
+                for (Value ptr : accesses) {
+                    if (ptr != write && aa.alias(AliasAnalysis.underlyingObject(ptr),
+                            AliasAnalysis.underlyingObject(write)) != AliasResult.NO_ALIAS) return null;
+                }
+                accesses.add(write);
             }
         }
-        return new LoopVectorizer(iv, body, sums, shiftedIndices, needsIndices);
+        return new LoopVectorizer(iv, body, reductions, shiftedIndices, needsIndices);
     }
 
     private static boolean localAddress(Value ptr, BasicBlock bb) {
@@ -161,18 +189,31 @@ final class LoopVectorizer {
                 && !(g.getBasePtr() instanceof Instruction p && p.getParent() == iv.getParent());
     }
 
-    private static boolean isPlusOneAdd(Value v, PhiInst iv, BasicBlock bb) {
-        if (!(v instanceof BinaryInst b) || b.getParent() != bb
-                || b.getOp() != Op.ADD || b.getType() != IntType.I32) {
-            return false;
-        }
-        return (b.getLhs() == iv && b.getRhs() instanceof ConstInt cr && cr.isOne())
-                || (b.getRhs() == iv && b.getLhs() instanceof ConstInt cl && cl.isOne());
+    private static boolean unitStride(BinaryInst b, PhiInst iv) {
+        if (b.getParent() != iv.getParent() || b.getType() != IntType.I32) return false;
+        Value offset;
+        if (b.getLhs() == iv && (b.getOp() == Op.ADD || b.getOp() == Op.SUB)) offset = b.getRhs();
+        else if (b.getRhs() == iv && b.getOp() == Op.ADD) offset = b.getLhs();
+        else return false;
+        return !(offset instanceof Instruction def && def.getParent() == iv.getParent());
     }
 
-    private static boolean isSignedLessThan(ICmpInst cmp, BinaryInst step) {
-        return (cmp.getLhs() == step && cmp.getPred() == ICmpInst.Pred.SLT)
-                || (cmp.getRhs() == step && cmp.getPred() == ICmpInst.Pred.SGT);
+    Value guardIndices(BasicBlock pre, Value enter, Value start, Value end) {
+        // 主循环最多执行 2^32-1 项。对步长 +1 的 i32 序列，首项 <= 末项等价于中间不回绕。
+        Value last = null;
+        for (BinaryInst idx : shiftedIndices) {
+            if (idx.getRhs() instanceof ConstInt c && idx.getOp() == Op.ADD) {
+                int k = c.getI32();
+                if (k == 1 || (k < 0 && start instanceof ConstInt s
+                        && (long) s.getI32() + k >= Integer.MIN_VALUE)) continue;
+            }
+            if (last == null) last = bin(pre, Op.ADD, end, ConstInt.i32(-1));
+            Value firstIndex = append(pre, idx.cloneWithRemap(Map.of(iv, start), null));
+            Value lastIndex = append(pre, idx.cloneWithRemap(Map.of(iv, last), null));
+            Value ordered = append(pre, new ICmpInst(Pred.SLE, firstIndex, lastIndex));
+            enter = bin(pre, Op.AND, enter, ordered);
+        }
+        return enter;
     }
 
     int factor() {
@@ -181,7 +222,7 @@ final class LoopVectorizer {
     }
 
     void emit(BasicBlock oldPre, BasicBlock pre, BasicBlock main, BasicBlock exit,
-              Map<PhiInst, Value> results) {
+              Map<PhiInst, Value> results, Map<Value, Value> lastIteration) {
         Value start = iv.getIncomingValueForBlock(oldPre);
         PhiInst index = new PhiInst(IntType.I32);
         index.addIncoming(pre, start);
@@ -199,15 +240,12 @@ final class LoopVectorizer {
 
         Map<Value, Value> gepRemap = new HashMap<>();
         gepRemap.put(iv, index);
-        if (!shiftedIndices.isEmpty()) {
-            Value shiftedIndex = bin(main, Op.ADD, index, ConstInt.i32(1));
-            for (Value s : shiftedIndices) {
-                gepRemap.put(s, shiftedIndex);
-            }
+        for (BinaryInst idx : shiftedIndices) {
+            gepRemap.put(idx, append(main, idx.cloneWithRemap(gepRemap, null)));
         }
 
-        Map<ReductionPhi, List<Value>> terms = new HashMap<>();
-        for (ReductionPhi r : sums) terms.put(r, new ArrayList<>());
+        Map<Reduction, List<Value>> terms = new HashMap<>();
+        for (Reduction r : reductions) terms.put(r, new ArrayList<>());
         Map<Value, Value> bases = new HashMap<>();
         for (int k = 0; k < factor(); k += WIDTH) {
             Map<Value, Value> values = new HashMap<>();
@@ -238,27 +276,30 @@ final class LoopVectorizer {
                 main.addInst(wide);
                 values.put(inst, wide);
             }
-            for (ReductionPhi r : sums) terms.get(r).add(vector(pre, values, r.termExpr()));
+            for (Reduction r : reductions) terms.get(r).add(vector(pre, values, r.term()));
         }
 
-        for (ReductionPhi r : sums) {
+        for (Reduction r : reductions) {
             PhiInst acc = new PhiInst(VEC);
             main.addFirst(acc);
-            acc.addIncoming(pre, ZeroInit.of(VEC));
+            Value init = r.phi().getIncomingValueForBlock(oldPre);
+            // min/max 重复合并初值不改变结果；加减法的初值只能在退出时计入一次。
+            acc.addIncoming(pre, r.extremum() ? broadcast(pre, init) : ZeroInit.of(VEC));
             List<Value> parts = terms.get(r);
-            Value total = bin(main, Op.ADD, parts.get(0), parts.get(1));
+            Value total = r.combine(main, parts.get(0), parts.get(1));
             if (parts.size() == 4) {
-                total = bin(main, Op.ADD, total, bin(main, Op.ADD, parts.get(2), parts.get(3)));
+                total = r.combine(main, total, r.combine(main, parts.get(2), parts.get(3)));
             }
-            Value next = bin(main, Op.ADD, acc, total);
+            Value next = r.combine(main, acc, total);
             acc.addIncoming(main, next);
-            // 水平归约和初值合并只在退出时做一次。i32 加减均按模 2^32 计算。
             Value high = append(exit, new ShuffleInst(next, new IntVector(2, 3, 0, 1)));
-            Value pairs = bin(exit, Op.ADD, next, high);
+            Value pairs = r.combine(exit, next, high);
             Value lo = append(exit, new ExtractElementInst(pairs, 0));
             Value hi = append(exit, new ExtractElementInst(pairs, 1));
-            Value sum = bin(exit, Op.ADD, lo, hi);
-            results.put(r.phi(), bin(exit, r.op(), r.phi().getIncomingValueForBlock(oldPre), sum));
+            Value result = r.combine(exit, lo, hi);
+            if (!r.extremum()) result = bin(exit, r.kind() == Kind.SUM ? Op.ADD : Op.SUB, init, result);
+            results.put(r.phi(), result);
+            lastIteration.put(r.phi().getIncomingValueForBlock(iv.getParent()), result);
         }
         if (needsIndices) indices.addIncoming(main, bin(main, Op.ADD, indices, IntVector.splat(factor())));
         Value next = bin(main, Op.ADD, index, ConstInt.i32(factor()));

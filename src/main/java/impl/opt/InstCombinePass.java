@@ -368,36 +368,43 @@ public final class InstCombinePass implements IRPass {
         if (sel.getTrueVal().equals(sel.getFalseVal())) {
             return sel.getTrueVal();
         }
-        // 提取两臂公共的循环累加器：select(c, s+x, s) -> s+select(c, x, 0)。
+        // 提取两臂公共的循环累加器：select(c, s+x, s-y) -> s+select(c, x, -y)。
         // 保持 i32 回绕语义，后续可并行归约不依赖 s 的项。
         if (sel.getType() == IntType.I32) {
-            for (boolean onTrue : new boolean[] {true, false}) {
-                Value arm = onTrue ? sel.getTrueVal() : sel.getFalseVal();
-                Value other = onTrue ? sel.getFalseVal() : sel.getTrueVal();
-                if (!(arm instanceof BinaryInst add) || add.getOp() != Op.ADD) continue;
-                Value acc = add.getLhs() instanceof PhiInst ? add.getLhs() : add.getRhs();
-                if (!(acc instanceof PhiInst phi) || !phi.getOperands().contains(sel)) continue;
-                Value x = add.getLhs() == acc ? add.getRhs() : add.getLhs();
-                Value y;
-                if (other == acc) {
-                    y = ConstInt.i32(0);
-                } else if (other instanceof BinaryInst alt && alt.getOp() == Op.ADD
-                        && (alt.getLhs() == acc || alt.getRhs() == acc)) {
-                    y = alt.getLhs() == acc ? alt.getRhs() : alt.getLhs();
-                } else {
-                    continue;
+            Value t = sel.getTrueVal(), f = sel.getFalseVal();
+            for (Value arm : List.of(t, f)) {
+                if (!(arm instanceof BinaryInst bin) || (bin.getOp() != Op.ADD && bin.getOp() != Op.SUB)) continue;
+                for (Value acc : bin.getOperands()) {
+                    if (!(acc instanceof PhiInst phi) || !phi.getOperands().contains(sel)) continue;
+                    Value x = delta(t, phi), y = delta(f, phi);
+                    if (x == null || y == null) continue;
+                    if (x instanceof BinaryInst neg && neg.getParent() == null) bb.insertBefore(sel, neg);
+                    if (y instanceof BinaryInst neg && neg.getParent() == null) bb.insertBefore(sel, neg);
+                    SelectInst term = new SelectInst(sel.getCond(), x, y);
+                    BinaryInst sum = new BinaryInst(Op.ADD, IntType.I32, acc, term);
+                    bb.insertBefore(sel, term);
+                    bb.insertBefore(sel, sum);
+                    return sum;
                 }
-                SelectInst term = new SelectInst(sel.getCond(), onTrue ? x : y, onTrue ? y : x);
-                BinaryInst sum = new BinaryInst(Op.ADD, IntType.I32, acc, term);
-                bb.insertBefore(sel, term);
-                bb.insertBefore(sel, sum);
-                return sum;
             }
         }
         if (sel.getType() == IntType.I1
                 && sel.getTrueVal() instanceof ConstInt t && t.isOne()
                 && sel.getFalseVal() instanceof ConstInt f && f.isZero()) {
             return sel.getCond();
+        }
+        return null;
+    }
+
+    private static Value delta(Value arm, PhiInst acc) {
+        if (arm == acc) return ConstInt.i32(0);
+        if (!(arm instanceof BinaryInst b)) return null;
+        if (b.getOp() == Op.ADD) {
+            if (b.getLhs() == acc) return b.getRhs();
+            if (b.getRhs() == acc) return b.getLhs();
+        }
+        if (b.getOp() == Op.SUB && b.getLhs() == acc) {
+            return new BinaryInst(Op.SUB, IntType.I32, ConstInt.i32(0), b.getRhs());
         }
         return null;
     }
